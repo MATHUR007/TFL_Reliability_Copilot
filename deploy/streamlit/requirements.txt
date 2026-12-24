@@ -1,0 +1,13 @@
+# Lean runtime for the public dashboard on Streamlit Community Cloud.
+# (No dbt, no scikit-learn: the warehouse job trains the model and publishes its report.)
+streamlit>=1.40,<2
+altair>=5.4
+pandas>=2.2
+numpy>=1.26
+duckdb>=1.1
+boto3>=1.35
+sqlglot>=25
+langgraph>=0.2
+groq>=1.7.0
+python-dotenv>=1.0
+requests>=2.32

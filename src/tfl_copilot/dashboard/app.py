@@ -532,8 +532,6 @@ with tabs[4]:
         st.session_state.chat.append({"role": "assistant", "result": result})
 
 st.markdown("---")
-st.caption(f"Data: {src.label} · "
-           f"{'published warehouse (dbt marts in DuckDB)' if CLOUD else f'warehouse `{src.db_path.name}`'}"
-           f" · dbt marts in DuckDB · "
-           f"dates are London time · "
+where = "published warehouse" if CLOUD else f"warehouse `{src.db_path.name}`"
+st.caption(f"Data: {src.label} · {where} · dbt marts in DuckDB · dates are London time · "
            f"{date.today():%d %b %Y}")
