@@ -1,0 +1,18 @@
+version: 2
+
+models:
+  - name: int_line_poll_status
+    description: Worst status per line per poll.
+    columns:
+      - name: status_class
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['good', 'info', 'planned_closure', 'disrupted', 'closed']
+  - name: int_poll_timeline
+    columns:
+      - name: poll_id
+        data_tests: [unique, not_null]
+  - name: int_line_poll_intervals
+    description: Per-line polls with observed/unobserved minutes and London local time.

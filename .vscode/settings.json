@@ -1,0 +1,34 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
+  "python.terminal.activateEnvironment": true,
+  "python.testing.pytestEnabled": true,
+  "python.testing.pytestArgs": ["tests"],
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+    "editor.formatOnSave": false,
+    "editor.codeActionsOnSave": { "source.organizeImports": "explicit" },
+    "editor.rulers": [100]
+  },
+  "ruff.lint.run": "onSave",
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/.pytest_cache": true,
+    "**/.ruff_cache": true
+  },
+  "files.associations": {
+    "dbt_project/models/**/*.sql": "jinja-sql",
+    "dbt_project/macros/**/*.sql": "jinja-sql"
+  },
+  "search.exclude": {
+    "**/.venv": true,
+    "**/data": true,
+    "**/data_synthetic": true,
+    "**/dbt_project/target*": true
+  },
+  "files.watcherExclude": {
+    "**/data/**": true,
+    "**/data_synthetic/**": true,
+    "**/dbt_project/target*/**": true
+  },
+  "terminal.integrated.defaultProfile.windows": "PowerShell"
+}

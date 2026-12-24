@@ -1,0 +1,24 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    { "name": "Collector: one poll", "type": "debugpy", "request": "launch",
+      "module": "tfl_copilot.collector", "args": ["--once", "-v"], "console": "integratedTerminal" },
+    { "name": "Collector: loop", "type": "debugpy", "request": "launch",
+      "module": "tfl_copilot.collector", "args": ["--loop", "-v"], "console": "integratedTerminal" },
+    { "name": "Warehouse: dbt build (real)", "type": "debugpy", "request": "launch",
+      "module": "tfl_copilot.warehouse.build", "args": ["--source", "real", "build"],
+      "console": "integratedTerminal" },
+    { "name": "Agent CLI (synthetic)", "type": "debugpy", "request": "launch",
+      "module": "tfl_copilot.agent.cli",
+      "args": ["--source", "synthetic", "Which line was most disrupted?"],
+      "console": "integratedTerminal" },
+    { "name": "Eval: fake model", "type": "debugpy", "request": "launch",
+      "module": "tfl_copilot.eval.harness", "args": ["--provider", "fake"],
+      "console": "integratedTerminal" },
+    { "name": "Dashboard (Streamlit)", "type": "debugpy", "request": "launch",
+      "module": "streamlit", "args": ["run", "src/tfl_copilot/dashboard/app.py"],
+      "console": "integratedTerminal" },
+    { "name": "pytest: current file", "type": "debugpy", "request": "launch",
+      "module": "pytest", "args": ["${file}"], "console": "integratedTerminal" }
+  ]
+}

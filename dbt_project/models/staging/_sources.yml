@@ -1,0 +1,15 @@
+version: 2
+
+sources:
+  - name: raw
+    description: >
+      Raw JSONL files appended by the collector (or by the synthetic generator, in the synthetic
+      warehouse). Exposed as views by the `create_raw_views` macro. Never modified by dbt.
+    schema: raw
+    tables:
+      - name: line_status
+        description: One row per line per status entry per poll (a line can have several).
+      - name: arrivals
+        description: One row per arrival prediction per poll (gzip-compressed JSONL).
+      - name: poll_log
+        description: One row per API call attempted (success or failure). Explains gaps.

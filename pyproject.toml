@@ -1,0 +1,86 @@
+[project]
+name = "london-transport-copilot"
+version = "0.1.0"
+description = "TfL reliability data pipeline, risk model and text-to-SQL agent (portfolio project)"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    # the core is deliberately tiny: it is all the cloud collector needs. Everything else lives
+    # in dependency groups (below) so GitHub Actions jobs install only what they use.
+    "requests>=2.32",
+    "python-dotenv>=1.0",
+]
+
+[dependency-groups]
+# raw-file storage on Cloudflare R2 / any S3-compatible bucket
+collector = ["boto3>=1.35"]
+# DuckDB + dbt + the risk model
+warehouse = [
+    "duckdb>=1.1",
+    "pandas>=2.2",
+    "numpy>=1.26",
+    "dbt-core>=1.9",
+    "dbt-duckdb>=1.9",
+    "scikit-learn>=1.5",
+    "boto3>=1.35",
+]
+# dashboard + SQL agent
+app = [
+    "duckdb>=1.1",
+    "pandas>=2.2",
+    "numpy>=1.26",
+    "sqlglot>=25",
+    "langgraph>=0.2",
+    "streamlit>=1.40",
+    "altair>=5.4",
+    "groq>=1.7.0",
+    "boto3>=1.35",
+]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "vl-convert-python>=1.9.0.post1",
+    "pyyaml>=6",
+    "pathspec>=0.12",
+]
+
+[tool.uv]
+# plain `uv sync` installs everything for local development; the cloud workflows opt out with
+# `--no-default-groups --group collector` (etc.).
+default-groups = ["dev", "collector", "warehouse", "app"]
+
+[project.scripts]
+tfl-collect = "tfl_copilot.collector.cli:main"
+tfl-warehouse = "tfl_copilot.warehouse.build:main"
+tfl-synth = "tfl_copilot.eval.synthetic:main"
+tfl-train = "tfl_copilot.ml.train:main"
+tfl-eval = "tfl_copilot.eval.harness:main"
+tfl-ask = "tfl_copilot.agent.cli:main"
+tfl-cloud = "tfl_copilot.cloud.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tfl_copilot"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# the few-shot examples are one-line JSON inside a prompt string; wrapping would change them
+"src/tfl_copilot/agent/schema_context.py" = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -m 'not network'"
+markers = [
+    "slow: builds a dbt warehouse (deselect with -m 'not slow')",
+    "network: talks to the real TfL API",
+]

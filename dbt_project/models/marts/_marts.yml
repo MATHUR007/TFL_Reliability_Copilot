@@ -1,0 +1,83 @@
+version: 2
+
+models:
+  - name: dim_line
+    description: One row per line (Tube, Elizabeth line, DLR, Overground).
+    columns:
+      - name: line_id
+        data_tests: [unique, not_null]
+      - name: mode_name
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['tube', 'dlr', 'elizabeth-line', 'overground']
+
+  - name: mart_current_status
+    description: Latest observed status per line in this dataset.
+    columns:
+      - name: line_id
+        data_tests: [unique, not_null]
+      - name: status_class
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['good', 'info', 'planned_closure', 'disrupted', 'closed']
+
+  - name: mart_line_reliability_hourly
+    description: >
+      Reliability per line x London date x London hour, weighted by OBSERVED minutes.
+      Service Closed minutes are excluded from the denominator (open_minutes).
+    columns:
+      - name: pct_disrupted
+        description: 0-100. NULL when the line was closed for the whole hour.
+        data_tests:
+          - value_in_range:
+              arguments:
+                min_value: 0
+                max_value: 100.000001   # tolerate float rounding (100.00000000000001)
+      - name: local_hour
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+                quote: false
+
+  - name: mart_line_reliability_daily
+    description: Reliability per line per London day (exact, computed from polls).
+    columns:
+      - name: pct_disrupted
+        data_tests:
+          - value_in_range:
+              arguments:
+                min_value: 0
+                max_value: 100.000001
+
+  - name: mart_reliability_by_hour_of_day
+    description: Typical hour-of-day pattern per line, split weekday/weekend.
+
+  - name: mart_disruption_events
+    description: Runs of consecutive disrupted polls per line (gap-aware).
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: duration_minutes
+        data_tests:
+          - value_in_range:
+              arguments:
+                min_value: 0
+                max_value: 100000
+
+  - name: mart_collection_gaps
+    description: Stretches where polling was missing for longer than max_gap_minutes.
+
+  - name: mart_data_coverage_daily
+    description: Per London day - polls, observed vs unobserved minutes, coverage %.
+    columns:
+      - name: local_date
+        data_tests: [unique, not_null]
+
+  - name: mart_service_level_hourly
+    description: Distinct vehicles with live predictions per line-hour (open lines only).
+
+  - name: ml_disruption_examples
+    description: Leak-safe training examples for the 60-minute disruption-onset model.

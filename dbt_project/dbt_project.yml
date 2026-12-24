@@ -1,0 +1,42 @@
+name: tfl_copilot
+version: "0.1.0"
+config-version: 2
+profile: tfl_copilot
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+vars:
+  # Overridden by `tfl-warehouse` (src/tfl_copilot/warehouse/build.py) per data source.
+  raw_dir: "../data/raw"
+  # The collector's intended cadence, and the longest span one poll is allowed to "cover".
+  # Anything longer is a collection GAP: the extra time is counted as unobserved, never as
+  # "good service" and never as "disrupted".
+  expected_poll_minutes: 5
+  max_gap_minutes: 15
+
+on-run-start:
+  - "{{ create_raw_views() }}"
+
+models:
+  tfl_copilot:
+    staging:
+      +materialized: view
+      +schema: staging
+    intermediate:
+      +materialized: view
+      +schema: intermediate
+    marts:
+      +materialized: table
+      +schema: marts
+    ml:
+      +materialized: table
+      +schema: ml
+
+seeds:
+  tfl_copilot:
+    +schema: ref

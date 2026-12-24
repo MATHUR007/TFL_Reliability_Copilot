@@ -1,0 +1,31 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    { "label": "1. Install dependencies (uv sync)", "type": "shell", "command": "uv sync",
+      "problemMatcher": [] },
+    { "label": "2. Collect TfL data once", "type": "shell",
+      "command": "uv run python -m tfl_copilot.collector --once -v", "problemMatcher": [] },
+    { "label": "2b. Collector loop (every 5 min, Ctrl+C to stop)", "type": "shell",
+      "command": "uv run python -m tfl_copilot.collector --loop -v", "isBackground": true,
+      "problemMatcher": [] },
+    { "label": "3. Build warehouse - REAL data (dbt)", "type": "shell",
+      "command": "uv run tfl-warehouse --source real build", "problemMatcher": [] },
+    { "label": "3b. Build SYNTHETIC demo warehouse", "type": "shell",
+      "command": "uv run tfl-synth --build", "problemMatcher": [] },
+    { "label": "4. Train risk model (real; refuses if too little data)", "type": "shell",
+      "command": "uv run tfl-train --source real", "problemMatcher": [] },
+    { "label": "5. Dashboard", "type": "shell",
+      "command": "uv run streamlit run src/tfl_copilot/dashboard/app.py", "isBackground": true,
+      "problemMatcher": [] },
+    { "label": "Eval - FAKE model (harness check only)", "type": "shell",
+      "command": "uv run tfl-eval --provider fake", "problemMatcher": [] },
+    { "label": "Eval - Groq smoke test (5 questions)", "type": "shell",
+      "command": "uv run tfl-eval --provider groq --limit 5", "problemMatcher": [] },
+    { "label": "Eval - Groq full run (resumable)", "type": "shell",
+      "command": "uv run tfl-eval --provider groq", "problemMatcher": [] },
+    { "label": "Test (pytest)", "type": "shell", "command": "uv run pytest",
+      "group": { "kind": "test", "isDefault": true }, "problemMatcher": [] },
+    { "label": "Lint (ruff)", "type": "shell", "command": "uv run ruff check .",
+      "problemMatcher": [] }
+  ]
+}

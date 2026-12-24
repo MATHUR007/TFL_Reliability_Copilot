@@ -1,0 +1,22 @@
+status_severity,status_class,disruption_level,severity_rank,notes
+0,info,0,2,Special Service (e.g. event service) - informational
+1,planned_closure,0,3,Closed - announced closure
+2,disrupted,3,6,Suspended
+3,disrupted,2,5,Part Suspended
+4,planned_closure,0,3,Planned Closure
+5,planned_closure,0,3,Part Closure (usually engineering works)
+6,disrupted,3,6,Severe Delays
+7,disrupted,2,5,Reduced Service
+8,planned_closure,0,3,Bus Service (replacement buses during works)
+9,disrupted,1,4,Minor Delays
+10,good,0,1,Good Service
+11,planned_closure,0,3,Part Closed
+12,info,0,2,Exit Only
+13,info,0,2,No Step Free Access
+14,info,0,2,Change of frequency
+15,disrupted,2,5,Diverted
+16,disrupted,3,6,Not Running
+17,disrupted,1,4,Issues Reported
+18,good,0,1,No Issues
+19,info,0,2,Information
+20,closed,0,0,Service Closed - overnight / out of hours; NOT a disruption

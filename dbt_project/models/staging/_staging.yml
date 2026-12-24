@@ -1,0 +1,33 @@
+version: 2
+
+models:
+  - name: stg_line_status
+    description: Cleaned status entries; one row per poll x line x status entry (UTC timestamps).
+    columns:
+      - name: poll_id
+        data_tests: [not_null]
+      - name: polled_at_utc
+        data_tests: [not_null]
+      - name: line_id
+        data_tests: [not_null]
+      - name: status_severity
+        description: TfL severity code. Every code must exist in the status_severity_map seed.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('status_severity_map')
+                field: status_severity
+  - name: stg_arrivals
+    description: Arrival predictions per poll.
+    columns:
+      - name: poll_id
+        data_tests: [not_null]
+  - name: stg_poll_log
+    description: One row per API call attempt.
+    columns:
+      - name: endpoint
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['status', 'arrivals']

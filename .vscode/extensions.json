@@ -1,0 +1,15 @@
+{
+  "recommendations": [
+    "ms-python.python",
+    "ms-python.vscode-pylance",
+    "charliermarsh.ruff",
+    "innoverio.vscode-dbt-power-user",
+    "ms-toolsai.jupyter",
+    "mechatroner.rainbow-csv",
+    "qwtel.sqlite-viewer",
+    "redhat.vscode-yaml",
+    "yzhang.markdown-all-in-one",
+    "bierner.markdown-mermaid",
+    "github.vscode-github-actions"
+  ]
+}

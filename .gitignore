@@ -1,0 +1,37 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# environments / caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# data: real collected data and the synthetic fixture are regenerated, never committed
+data/
+data_synthetic/
+data_synthetic.build.lock
+*.duckdb
+*.duckdb.wal
+
+# dbt build output
+dbt_project/target*/
+dbt_project/logs/
+dbt_project/dbt_packages/
+logs/
+
+# generated reports (rerun the commands to recreate them); eval run progress files
+reports/eval/runs/
+reports/synthetic/
+reports/real/
+reports/eval/*_eval_*.md
+reports/eval/*_eval_*.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.local

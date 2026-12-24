@@ -1,0 +1,14 @@
+# Two targets = two completely separate DuckDB files (real vs synthetic).
+# `tfl-warehouse` sets TFL_DUCKDB_PATH to an absolute path; the defaults are for manual runs
+# from inside dbt_project/.
+tfl_copilot:
+  target: real
+  outputs:
+    real:
+      type: duckdb
+      path: "{{ env_var('TFL_DUCKDB_PATH', '../data/warehouse/tfl_real.duckdb') }}"
+      threads: 4
+    synthetic:
+      type: duckdb
+      path: "{{ env_var('TFL_DUCKDB_PATH', '../data_synthetic/warehouse/tfl_synthetic.duckdb') }}"
+      threads: 4
