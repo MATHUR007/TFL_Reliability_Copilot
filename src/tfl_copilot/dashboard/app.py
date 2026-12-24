@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import threading
 import uuid
 from datetime import UTC, date, datetime
@@ -18,7 +19,6 @@ from tfl_copilot.cloud import remote_db
 from tfl_copilot.config import get_source
 from tfl_copilot.dashboard import charts, data
 from tfl_copilot.dashboard import theme as T
-from tfl_copilot.ml import train as mltrain
 
 st.set_page_config(page_title="London Transport Reliability Copilot", page_icon="🚇",
                    layout="wide")
@@ -348,13 +348,16 @@ with tabs[3]:
 
     @st.cache_data(ttl=300, show_spinner="Evaluating model...")
     def model_doc(source_name: str, db_mtime: float) -> dict:
+        from tfl_copilot.ml import train as mltrain  # scikit-learn: not installed in the cloud app
+
         return mltrain.train_and_report(get_source(source_name), write=False)
 
     if CLOUD:  # the warehouse job trained the model; the published file carries its report
-        doc = mltrain.load_status(src)
-        if doc is None:
+        report = src.reports_dir / "model_status.json"
+        if not report.exists():
             st.warning("The published data has no model report.")
             st.stop()
+        doc = json.loads(report.read_text(encoding="utf-8"))
     else:
         doc = model_doc(src.name, src.db_path.stat().st_mtime)
     if doc["status"] == "insufficient_data":

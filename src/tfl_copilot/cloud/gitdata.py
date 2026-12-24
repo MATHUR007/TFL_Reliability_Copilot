@@ -102,6 +102,8 @@ def commit_and_push(directory: Path, message: str, remote: str | None = None,
     another job pushed first: fetch their commits, replay ours on top, try again.
     """
     directory = Path(directory)
+    if not (directory / ".git").exists():
+        raise GitError(f"{directory} is not a git working copy; run `tfl-cloud data-sync` first.")
     if remote is None:
         remote = run_git(["remote", "get-url", "origin"], cwd=directory).stdout.strip()
     env = auth_env(remote, token)

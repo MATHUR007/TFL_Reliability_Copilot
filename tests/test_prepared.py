@@ -22,11 +22,9 @@ def test_every_prepared_query_runs_on_the_fixture(synth, item):
 
 
 @pytest.mark.parametrize("item", PREPARED, ids=lambda i: i.id)
-def test_every_prepared_query_runs_on_the_published_cloud_db(cloud_published, item, tmp_path):
-    client, cfg, _ = cloud_published
-    p = tmp_path / "d.duckdb"
-    p.write_bytes(client.objects[cfg.db_key])
-    assert run_prepared(p, item).status == "answered"
+def test_every_prepared_query_runs_on_the_published_cloud_db(cloud_published, item):
+    db = cloud_published["release_dir"] / "dashboard.duckdb"
+    assert run_prepared(db, item).status == "answered"
 
 
 def test_prepared_ids_are_unique():

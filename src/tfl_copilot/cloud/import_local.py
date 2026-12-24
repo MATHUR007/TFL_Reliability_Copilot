@@ -63,7 +63,7 @@ def import_local_raw(local_raw: Path, data_dir: Path, dry_run: bool = False) -> 
             sf = day_dir / SOURCES
             merged_cache[day_dir] = (set(json.loads(sf.read_text(encoding="utf-8")))
                                      if sf.exists() else set())
-        in_day = rel.relative_to(rel.parts[0], rel.parts[1]).as_posix()
+        in_day = Path(*rel.parts[2:]).as_posix()
         if dest.exists() or in_day in merged_cache[day_dir]:
             stats.already_there += 1
             continue
