@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 from ..config import DBT_DIR, EXPECTED_POLL_MINUTES, MAX_GAP_MINUTES, DataSource, get_source
 
@@ -26,7 +27,7 @@ def has_raw_status(source: DataSource) -> bool:
     return d.exists() and any(d.rglob("*.jsonl*"))
 
 
-def run_dbt(source: DataSource, args: list[str]) -> int:
+def run_dbt(source: DataSource, args: list[str], target_path: Path | None = None) -> int:
     """Invoke dbt in-process with project/profile/target dirs for ``source``."""
     from dbt.cli.main import dbtRunner
 
@@ -50,7 +51,7 @@ def run_dbt(source: DataSource, args: list[str]) -> int:
         "--project-dir", str(DBT_DIR),
         "--profiles-dir", str(DBT_DIR),
         "--target", source.name,
-        "--target-path", str(DBT_DIR / f"target_{source.name}"),
+        "--target-path", str(target_path or DBT_DIR / f"target_{source.name}"),
         "--vars", json.dumps(variables),
     ]
     result = dbtRunner().invoke(cmd)

@@ -1,0 +1,75 @@
+# Cloud warehouse: compacts complete days on the data branch, runs dbt + its tests, trains the
+# risk model (when there is enough data), and publishes ONE small DuckDB file (a release asset)
+# for the dashboard. Nothing is published if a dbt test fails, so the dashboard keeps showing
+# the last good build.
+name: Warehouse
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+
+# contents: write: push the daily compaction commit and upload the release asset
+permissions:
+  contents: write
+
+concurrency:
+  group: warehouse
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the code (no credentials kept)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv (cached)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install the warehouse stack (dbt, DuckDB, scikit-learn)
+        run: uv sync --frozen --no-default-groups --group warehouse
+      - name: Check out the data branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: uv run --no-sync tfl-cloud data-sync --dir data_branch
+      - name: Compact complete days (many tiny files become one per day)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          uv run --no-sync tfl-cloud compact --dir data_branch
+          uv run --no-sync tfl-cloud data-push --dir data_branch --message "compact complete days"
+      - name: Build the warehouse with dbt (models + tests) and train the model
+        run: uv run --no-sync tfl-cloud build --data-dir data_branch
+      - name: Publish the dashboard database (overwrites the release asset)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --no-sync tfl-cloud publish
+      - name: Fail loudly if the collector has stalled
+        run: uv run --no-sync tfl-cloud status --data-dir data_branch --max-age-minutes 120
+
+  # GitHub disables scheduled workflows in a public repo after 60 days without "repository
+  # activity" (docs: Disabling and enabling a workflow). What counts as activity is not defined
+  # there, so this job does not rely on it: it re-enables the scheduled workflows through the
+  # API (what the web "Enable workflow" button does). LIMIT: if GitHub ever pauses every
+  # schedule at once, this job is paused too and cannot rescue itself; the dashboard then shows
+  # a stale-data warning, and one push to main (any edit) is the manual fix. Needs only
+  # actions:write.
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable the scheduled workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for wf in collect.yml warehouse.yml; do
+            gh api -X PUT "repos/$REPO/actions/workflows/$wf/enable" || echo "could not enable $wf (it may not exist)"
+          done

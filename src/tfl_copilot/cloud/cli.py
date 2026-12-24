@@ -1,16 +1,16 @@
 """``tfl-cloud``: commands run by the GitHub Actions workflows (and by you, to check things).
 
-    tfl-cloud check                 can I reach the bucket with these credentials?
-    tfl-cloud compact               fold complete days of raw files into daily files
-    tfl-cloud build                 compact + dbt build + risk model + publish the dashboard DB
-    tfl-cloud status                how fresh is the raw data / the published database?
-    tfl-cloud upload-raw            one-off upload of local data/raw (see scripts/)
+    tfl-cloud data-sync   check out the `data` branch into ./data_branch (creates it first time)
+    tfl-cloud data-push   commit what changed there and push, retrying if another job pushed
+    tfl-cloud compact     fold complete days of tiny files into one file per day
+    tfl-cloud build       dbt build + tests + risk model -> small dashboard database
+    tfl-cloud publish     upload that database to the `data-latest` release
+    tfl-cloud status      how fresh is the data?
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import sys
@@ -18,129 +18,152 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..config import REPO_ROOT
-from .compact import Compactor
-from .objstore import ObjectStore
-from .r2 import ConfigError, R2Config, make_client
+from . import gitdata
+from .compact import compact_days
 
 _STAMP = re.compile(r"part-(\d{8}T\d{6}Z)-")
 
 
-def _store() -> tuple[ObjectStore, R2Config]:
-    cfg = R2Config.from_env()
-    return ObjectStore(make_client(cfg), cfg.bucket), cfg
+def _remote(ns: argparse.Namespace) -> str:
+    if getattr(ns, "remote", None):
+        return ns.remote
+    server, repo = os.environ.get("GITHUB_SERVER_URL"), os.environ.get("GITHUB_REPOSITORY")
+    if server and repo:
+        return f"{server}/{repo}.git"
+    raise SystemExit("No remote: pass --remote or run inside GitHub Actions.")
 
 
-def latest_raw_poll(store: ObjectStore, cfg: R2Config) -> datetime | None:
-    days = sorted(store.list_prefixes(f"{cfg.raw_prefix}/line_status/"))
-    for pref in reversed(days):
-        stamps = [m.group(1) for o in store.list(pref) if (m := _STAMP.search(o.key))]
+def _token() -> str | None:
+    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None
+
+
+def latest_poll(data_dir: Path) -> datetime | None:
+    stamps: list[str] = []
+    ls = Path(data_dir) / "raw" / "line_status"
+    for day in sorted(ls.glob("dt=*"), reverse=True):
+        stamps = [m.group(1) for p in day.rglob("*") if (m := _STAMP.search(p.name))]
         if stamps:
-            return datetime.strptime(max(stamps), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
-    return None
+            break
+    if not stamps:
+        return None
+    return datetime.strptime(max(stamps), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
 
 
-def _summary(lines: list[str]) -> None:
-    path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if path:
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
+def cmd_data_sync(ns: argparse.Namespace) -> int:
+    how = gitdata.ensure_checkout(Path(ns.dir), _remote(ns), ns.branch, _token())
+    print(f"data branch '{ns.branch}': {how} in {ns.dir}")
+    return 0
 
 
-def cmd_check(ns: argparse.Namespace) -> int:
-    store, cfg = _store()
-    n = len(store.list(f"{cfg.raw_prefix}/")[:1])
-    print(f"bucket reachable; raw objects present: {'yes' if n else 'none yet'}")
-    if ns.write:
-        store.put("_healthcheck/ping.txt", b"ok")
-        print("write test OK (object _healthcheck/ping.txt)")
+def cmd_data_push(ns: argparse.Namespace) -> int:
+    out = gitdata.commit_and_push(Path(ns.dir), ns.message, ns.remote, ns.branch, _token())
+    print(f"data branch: {out}")
     return 0
 
 
 def cmd_compact(ns: argparse.Namespace) -> int:
-    store, cfg = _store()
-    stats = Compactor(store, cfg).run(rescan_all=ns.rescan_all)
+    stats = compact_days(Path(ns.dir) / "raw")
     print(stats.summary())
     return 0
 
 
-def cmd_build(ns: argparse.Namespace) -> int:
-    from .publish import BuildFailed, build_and_publish
+def cmd_dbt(ns: argparse.Namespace) -> int:
+    """Internal: run dbt on the scratch folder (called by `build` in a child process)."""
+    from ..warehouse.build import run_dbt, write_origin
+    from .publish import work_source
 
-    store, cfg = _store()
+    work = Path(ns.work_dir)
+    src = work_source(Path(ns.data_dir), work)
+    rc = run_dbt(src, ["build"], target_path=work / "dbt_target")
+    if rc == 0:
+        write_origin(src)
+    return rc
+
+
+def cmd_build(ns: argparse.Namespace) -> int:
+    from .publish import BuildFailed, build_dashboard_db
+
     try:
-        meta = build_and_publish(store, cfg, Path(ns.work_dir), publish=not ns.no_publish,
-                                 train=not ns.no_train, rescan_all=ns.rescan_all)
+        meta = build_dashboard_db(Path(ns.data_dir), Path(ns.work_dir), train=not ns.no_train)
     except BuildFailed as exc:
         print(f"BUILD FAILED: {exc}", file=sys.stderr)
         return 1
-    lines = ["### Warehouse build", f"* published: {meta['published']}",
-             f"* size: {meta['bytes']:,} bytes",
-             f"* data span (UTC): {meta['data_first_utc']} to {meta['data_last_utc']}",
-             f"* compaction: {meta['build_info']['compaction']}",
-             f"* inputs: {meta['build_info']['inputs']}"]
+    lines = ["### Warehouse build", f"* database size: {meta['bytes']:,} bytes",
+             f"* data span (UTC): {meta['data_first_utc']} to {meta['data_last_utc']}"]
     print("\n".join(lines))
-    _summary(lines)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    return 0
+
+
+def cmd_publish(ns: argparse.Namespace) -> int:
+    from .publish import BuildFailed, publish_release
+
+    try:
+        publish_release(Path(ns.work_dir), os.environ.get("GITHUB_REPOSITORY") or ns.repo,
+                        dest_dir=Path(ns.dest_dir) if ns.dest_dir else None)
+    except BuildFailed as exc:
+        print(f"PUBLISH FAILED: {exc}", file=sys.stderr)
+        return 1
+    print("published" + (f" to {ns.dest_dir}" if ns.dest_dir else " to the data-latest release"))
     return 0
 
 
 def cmd_status(ns: argparse.Namespace) -> int:
-    store, cfg = _store()
-    now = datetime.now(UTC)
-    last = latest_raw_poll(store, cfg)
-    rc = 0
+    last = latest_poll(Path(ns.data_dir))
     if last is None:
-        print("no raw polls found in the bucket")
-        rc = 1
-    else:
-        age = (now - last).total_seconds() / 60
-        print(f"last raw poll: {last:%Y-%m-%d %H:%M} UTC ({age:.0f} min ago)")
-        if ns.max_age_minutes and age > ns.max_age_minutes:
-            print(f"STALE: no new data for more than {ns.max_age_minutes} minutes. "
-                  "Check the Collector workflow runs in the Actions tab.", file=sys.stderr)
-            rc = 1
-    if store.head(cfg.meta_key):
-        meta = json.loads(store.get(cfg.meta_key))
-        print(f"published database: built {meta['build_info']['built_at_utc']}, "
-              f"{meta['bytes']:,} bytes, data to {meta['data_last_utc']}")
-    else:
-        print("published database: not yet published")
-    return rc
+        print("no polls found in the data branch")
+        return 1
+    age = (datetime.now(UTC) - last).total_seconds() / 60
+    print(f"last poll: {last:%Y-%m-%d %H:%M} UTC ({age:.0f} min ago)")
+    if ns.max_age_minutes and age > ns.max_age_minutes:
+        print(f"STALE: no new data for more than {ns.max_age_minutes} minutes. Check the "
+              "Collector workflow runs in the Actions tab.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="tfl-cloud", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check")
-    c.add_argument("--write", action="store_true", help="also write one tiny test object")
-    c.set_defaults(fn=cmd_check)
-    c = sub.add_parser("compact")
-    c.add_argument("--rescan-all", action="store_true", help="re-list every day, not just recent")
-    c.set_defaults(fn=cmd_compact)
-    c = sub.add_parser("build")
-    c.add_argument("--work-dir", default=str(REPO_ROOT / "cloud_work"))
-    c.add_argument("--no-publish", action="store_true", help="build but do not upload")
-    c.add_argument("--no-train", action="store_true")
-    c.add_argument("--rescan-all", action="store_true")
-    c.set_defaults(fn=cmd_build)
-    c = sub.add_parser("status")
-    c.add_argument("--max-age-minutes", type=int, default=None,
-                   help="exit 1 if the newest raw poll is older than this")
-    c.set_defaults(fn=cmd_status)
-    c = sub.add_parser("upload-raw")
-    c.add_argument("--src", default=None)
-    c.add_argument("--dry-run", action="store_true")
-    ns = ap.parse_args(argv)
-    if ns.cmd == "upload-raw":
-        from .upload import main as upload_main
 
-        return upload_main((["--src", ns.src] if ns.src else [])
-                           + (["--dry-run"] if ns.dry_run else []))
+    def add(name: str, fn, help_: str = ""):
+        c = sub.add_parser(name, help=help_)
+        c.set_defaults(fn=fn)
+        return c
+
+    c = add("data-sync", cmd_data_sync)
+    c.add_argument("--dir", default="data_branch")
+    c.add_argument("--branch", default=gitdata.DATA_BRANCH)
+    c.add_argument("--remote", default=None)
+    c = add("data-push", cmd_data_push)
+    c.add_argument("--dir", default="data_branch")
+    c.add_argument("--branch", default=gitdata.DATA_BRANCH)
+    c.add_argument("--remote", default=None)
+    c.add_argument("--message", default="update data")
+    c = add("compact", cmd_compact)
+    c.add_argument("--dir", default="data_branch")
+    c = add("dbt", cmd_dbt, "internal: used by `build`")
+    c.add_argument("--data-dir", required=True)
+    c.add_argument("--work-dir", required=True)
+    c = add("build", cmd_build)
+    c.add_argument("--data-dir", default="data_branch")
+    c.add_argument("--work-dir", default=str(REPO_ROOT / "cloud_work"))
+    c.add_argument("--no-train", action="store_true")
+    c = add("publish", cmd_publish)
+    c.add_argument("--work-dir", default=str(REPO_ROOT / "cloud_work"))
+    c.add_argument("--repo", default=None, help="owner/name (default: $GITHUB_REPOSITORY)")
+    c.add_argument("--dest-dir", default=None, help="copy files here instead (dry runs)")
+    c = add("status", cmd_status)
+    c.add_argument("--data-dir", default="data_branch")
+    c.add_argument("--max-age-minutes", type=int, default=None)
+    ns = ap.parse_args(argv)
     try:
         return ns.fn(ns)
-    except ConfigError as exc:
-        print(f"{exc}. Set them as environment variables (GitHub secrets in the workflows, "
-              ".env locally).", file=sys.stderr)
-        return 2
+    except gitdata.GitError as exc:
+        print(f"git error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

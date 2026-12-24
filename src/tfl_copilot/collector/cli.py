@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import threading
 
@@ -34,11 +35,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slot-minutes", type=int, default=10,
                    help="nominal gap between scheduled runs, used with --arrivals-every-minutes")
     p.add_argument("--out", default=None, help="raw output directory (default data/raw)")
-    p.add_argument("--r2", action="store_true",
-                   help="write to the Cloudflare R2 bucket described by the R2_* environment "
-                        "variables (see .env.example) instead of local files")
-    p.add_argument("--s3-bucket", default=None, help="write to S3 instead (untested, optional)")
+    p.add_argument("--tolerate-api-errors", action="store_true",
+                   help="--once only: exit 0 when TfL itself failed (the failure is still "
+                        "recorded in the poll log). Storage/config errors always fail. Used by "
+                        "the scheduled workflow so a TfL outage does not send an email per run")
+    p.add_argument("--gzip-all", action="store_true",
+                   help="gzip every raw file (the cloud collector: files live in a git branch)")
+    p.add_argument("--aggregate-arrivals", action="store_true",
+                   help="store arrivals as per-(poll, line) counts instead of every prediction "
+                        "(the cloud collector: keeps the git branch small)")
+    p.add_argument("--s3-bucket", default=None,
+                   help="write to an S3 bucket instead (optional upgrade path; untested)")
     p.add_argument("--s3-prefix", default="tfl-raw")
+    p.add_argument("--s3-endpoint", default=None,
+                   help="S3-compatible endpoint URL (e.g. Cloudflare R2); optional upgrade path")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
@@ -52,19 +62,10 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
-    if args.r2:
-        from ..cloud.r2 import ConfigError, R2Config, make_client
-
-        try:
-            r2 = R2Config.from_env()
-        except ConfigError as exc:
-            print(f"{exc}. Set them as environment variables / GitHub secrets.", file=sys.stderr)
-            return 2
-        store = S3Store(r2.bucket, r2.raw_prefix, client=make_client(r2))
-    elif args.s3_bucket:
-        store = S3Store(args.s3_bucket, args.s3_prefix)
+    if args.s3_bucket:
+        store = S3Store(args.s3_bucket, args.s3_prefix, endpoint_url=args.s3_endpoint)
     else:
-        store = LocalStore(args.out or get_source("real").raw_dir)
+        store = LocalStore(args.out or get_source("real").raw_dir, compress_all=args.gzip_all)
     client = TflClient(app_key=tfl_app_key())
 
     if not args.loop:
@@ -73,12 +74,15 @@ def main(argv: list[str] | None = None) -> int:
                                          args.slot_minutes)
         else:
             want_arrivals = args.arrivals_every != 0
-        res = poll_once(client, store, with_arrivals=want_arrivals)
+        res = poll_once(client, store, with_arrivals=want_arrivals,
+                        aggregate=args.aggregate_arrivals)
         print(f"poll {res.poll_id}: status_rows={res.n_status_rows} "
               f"arrival_rows={res.n_arrival_rows} ok={res.ok}")
         for err in res.errors:
             print("  error:", err, file=sys.stderr)
-        return 0 if res.ok else 1
+            if args.tolerate_api_errors and os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning title=TfL API error::{err[:200]}")  # visible on the run page
+        return 0 if (res.ok or args.tolerate_api_errors) else 1
 
     stop = threading.Event()
     try:

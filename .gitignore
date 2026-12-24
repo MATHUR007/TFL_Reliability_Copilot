@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
 
 # environments / caches
 .venv/
@@ -17,6 +20,10 @@ data_synthetic/
 data_synthetic.build.lock
 *.duckdb
 *.duckdb.wal
+
+# cloud scratch folders (checkout of the data branch + built warehouse)
+cloud_work/
+data_branch/
 
 # dbt build output
 dbt_project/target*/

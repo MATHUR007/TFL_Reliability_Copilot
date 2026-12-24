@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -104,6 +104,34 @@ class PollResult:
         return self.status_ok and self.arrivals_ok in (True, None)
 
 
+def aggregate_arrivals(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Reduce row-level arrival predictions to ONE row per (poll, line) with two counts.
+
+    The warehouse only ever uses these counts (predictions per line, distinct vehicles per
+    line: ``mart_service_level_hourly``), so the cloud collector stores just them. That turns
+    ~2,000 rows (~50 KB) per arrivals poll into ~19 rows (~1 KB) and keeps the git data
+    branch small. Rows that are already aggregated pass through unchanged.
+    """
+    agg: dict[tuple[str, str], dict[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if r.get("pre_n_predictions") is not None:
+            out.append(r)
+            continue
+        k = (r["poll_id"], r.get("line_id") or "")
+        a = agg.setdefault(k, {"poll_id": r["poll_id"], "polled_at_utc": r["polled_at_utc"],
+                               "line_id": r.get("line_id"), "pre_n_predictions": 0,
+                               "_veh": set()})
+        a["pre_n_predictions"] += 1
+        if r.get("vehicle_id"):
+            a["_veh"].add(r["vehicle_id"])
+    for k in sorted(agg):
+        a = agg[k]
+        a["pre_n_vehicles"] = len(a.pop("_veh"))
+        out.append(a)
+    return out
+
+
 def arrivals_due(now: datetime, every_minutes: int, slot_minutes: int = 10) -> bool:
     """Stateless thinning for ``--once`` runs (GitHub Actions has no memory between runs).
 
@@ -124,6 +152,7 @@ def poll_once(
     with_arrivals: bool = True,
     now: Callable[[], datetime] = utc_now,
     modes: tuple[str, ...] = MODES,
+    aggregate: bool = False,
 ) -> PollResult:
     """Fetch status (+ optionally arrivals), write raw files, always write a poll-log entry.
 
@@ -157,8 +186,10 @@ def poll_once(
             fetched = client.arrivals(line_ids)
             stamp = now()
             rows = flatten_arrivals(fetched.data, poll_id, stamp)
-            store.write("arrivals", rows, stamp, poll_id, compress=True)  # [] at night: no file
             result.arrivals_ok, result.n_arrival_rows = True, len(rows)
+            if aggregate:  # cloud: keep only the per-line counts the warehouse uses
+                rows = aggregate_arrivals(rows)
+            store.write("arrivals", rows, stamp, poll_id, compress=True)  # [] at night: no file
             log_rows.append(_log_row(poll_id, "arrivals", stamp, True, fetched.http_status,
                                      len(rows), fetched.latency_ms, fetched.attempts, None))
         except TflError as exc:

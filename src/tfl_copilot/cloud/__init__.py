@@ -1,4 +1,5 @@
-"""Cloud mode: Cloudflare R2 (S3-compatible) storage, compaction, publishing, remote loading.
+"""Cloud mode: a git ``data`` branch as the prototype's storage, daily compaction, a published
+dashboard database (GitHub Release asset) and the dashboard's remote loader.
 
-Nothing in here is used in local mode unless you opt in (``--r2`` / ``TFL_MODE=cloud``).
+Nothing in here is used in local mode unless you opt in (``TFL_MODE=cloud``).
 """

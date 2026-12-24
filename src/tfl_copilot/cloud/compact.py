@@ -1,184 +1,120 @@
-"""Daily compaction of the raw per-poll files, so the warehouse job never re-reads history.
+"""Daily compaction of the raw per-poll files in the data branch.
 
-Why: the collector writes ~3 small files every 10 minutes. Re-downloading and re-parsing
-thousands of them on every warehouse build would make the job slower and costlier every day.
-Instead, once a UTC day is complete, all of its raw files are folded into ONE file per dataset:
+Why: the cloud collector writes ~2-3 tiny gzip files every 10 minutes (one per dataset). Left
+alone that is ~340 files a day: the working tree, ``git clone`` and the dbt glob would all grow
+linearly forever. Once a UTC day is complete, its files are folded into ONE file per dataset:
 
-    raw/<dataset>/dt=D/hour=HH/part-*.jsonl[.gz]   (many small files, never modified)
-        -> compacted/<dataset>/dt=D/compacted.jsonl.gz   (one file per dataset per day)
+    raw/<dataset>/dt=D/hour=HH/part-*.jsonl.gz   (many tiny files)
+        -> raw/<dataset>/dt=D/compacted.jsonl.gz (one file) + compacted.sources.json
 
-* ``line_status`` / ``poll_log``: concatenated unchanged (gzip JSONL), so dbt reads them as before.
-* ``arrivals`` (the bulky one): reduced to one row per (poll, line) holding the prediction and
-  distinct-vehicle COUNTS, which is all the warehouse ever uses (mart_service_level_hourly).
-  Row-level predictions (station, platform, destination ...) are dropped in the cloud copy; the
-  raw files remain in the bucket if you ever want them.
-* A ``manifest.json`` remembers what was compacted (file count + bytes of the sources). Runs are
-  idempotent: unchanged days are skipped; a day whose raw files changed (a late upload) is
-  re-compacted; days older than ``relist_days`` are not even listed again, so the number of
-  R2 requests per run stays flat as history grows.
-* The current (incomplete) UTC day is never compacted - it is read from the raw files.
-* Raw files are NEVER deleted by this code.
+* Rows are concatenated unchanged (arrivals are already per-(poll, line) counts, see
+  ``collector.collect.aggregate_arrivals``; legacy row-level arrival files are aggregated here).
+* ``compacted.sources.json`` lists the files merged so far. It makes the job idempotent and
+  crash-safe: if a run dies after writing the compacted file but before deleting the sources,
+  the next run sees the sources are already merged and just deletes them (no double counting).
+  A late file for an already compacted day is merged in on the next run.
+* Today's (incomplete) UTC day is never touched, so a collector running right now is safe.
+* Git note: the small files stay in git HISTORY forever (history is append-only), so compaction
+  keeps the working tree and clone time flat, not the history. History growth is bounded by
+  the data rate itself (see docs/DEPLOY.md for the numbers) - compaction adds one more copy of
+  each day (~15% extra).
 """
 
 from __future__ import annotations
 
 import gzip
 import json
-import re
-from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+import os
+import shutil
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from .objstore import ObjectStore
-from .r2 import R2Config
+from ..collector.collect import aggregate_arrivals
 
 DATASETS = ("line_status", "poll_log", "arrivals")
-MANIFEST_VERSION = 1
-_DAY = re.compile(r"dt=(\d{4}-\d{2}-\d{2})/?$")
+COMPACTED = "compacted.jsonl.gz"
+SOURCES = "compacted.sources.json"
 
 
 def utc_today() -> date:
     return datetime.now(UTC).date()
 
 
-def parse_jsonl(data: bytes, key: str) -> list[dict[str, Any]]:
-    if key.endswith(".gz"):
+def read_rows(path: Path) -> list[dict[str, Any]]:
+    data = path.read_bytes()
+    if path.name.endswith(".gz"):
         data = gzip.decompress(data)
     return [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()]
 
 
-def encode_compacted(rows: Iterable[dict[str, Any]]) -> bytes:
+def encode_rows(rows: list[dict[str, Any]]) -> bytes:
     body = "".join(json.dumps(r, separators=(",", ":"), ensure_ascii=False) + "\n" for r in rows)
     return gzip.compress(body.encode("utf-8"), compresslevel=9, mtime=0)
 
 
-def aggregate_arrivals(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One row per (poll, line): how many predictions and how many distinct vehicles."""
-    agg: dict[tuple[str, str], dict[str, Any]] = {}
-    for r in rows:
-        k = (r["poll_id"], r.get("line_id") or "")
-        a = agg.setdefault(k, {"poll_id": r["poll_id"], "polled_at_utc": r["polled_at_utc"],
-                               "line_id": r.get("line_id"), "pre_n_predictions": 0,
-                               "_veh": set()})
-        a["pre_n_predictions"] += 1
-        if r.get("vehicle_id"):
-            a["_veh"].add(r["vehicle_id"])
-    out = []
-    for k in sorted(agg):
-        a = agg[k]
-        a["pre_n_vehicles"] = len(a.pop("_veh"))
-        out.append(a)
-    return out
-
-
 @dataclass
 class CompactStats:
-    compacted: list[str] = field(default_factory=list)  # "dataset/day"
-    unchanged: int = 0
-    skipped_old: int = 0
-    rows_in: int = 0
-    bytes_out: int = 0
+    days_compacted: list[str] = field(default_factory=list)  # "dataset/day"
+    files_merged: int = 0
+    files_removed: int = 0
+    skipped_today: int = 0
 
     def summary(self) -> str:
-        return (f"compacted {len(self.compacted)} day-files, {self.unchanged} unchanged, "
-                f"{self.skipped_old} old days not re-listed")
+        return (f"compacted {len(self.days_compacted)} day-datasets "
+                f"({self.files_merged} files merged, {self.files_removed} removed)")
 
 
-class Compactor:
-    def __init__(self, store: ObjectStore, cfg: R2Config,
-                 today: Callable[[], date] = utc_today, relist_days: int = 3,
-                 now: Callable[[], datetime] = lambda: datetime.now(UTC)):
-        self.store, self.cfg = store, cfg
-        self.today, self.relist_days, self.now = today, relist_days, now
+def _is_source(p: Path) -> bool:
+    return p.is_file() and ".jsonl" in p.name and p.name != COMPACTED
 
-    # ---- keys ---------------------------------------------------------------------------
-    @property
-    def manifest_key(self) -> str:
-        return f"{self.cfg.compacted_prefix}/manifest.json"
 
-    def compacted_key(self, dataset: str, day: str) -> str:
-        return f"{self.cfg.compacted_prefix}/{dataset}/dt={day}/compacted.jsonl.gz"
-
-    # ---- manifest -----------------------------------------------------------------------
-    def load_manifest(self) -> dict[str, Any]:
-        if self.store.head(self.manifest_key) is None:
-            return {"version": MANIFEST_VERSION, "days": {}}
-        m = json.loads(self.store.get(self.manifest_key))
-        if m.get("version") != MANIFEST_VERSION:
-            raise RuntimeError("Unknown compaction manifest version; refusing to guess.")
-        return m
-
-    def _save_manifest(self, m: dict[str, Any]) -> None:
-        self.store.put(self.manifest_key, json.dumps(m, indent=1, sort_keys=True).encode(),
-                       "application/json")
-
-    # ---- compaction ---------------------------------------------------------------------
-    def run(self, rescan_all: bool = False) -> CompactStats:
-        stats = CompactStats()
-        manifest = self.load_manifest()
-        today = self.today()
-        changed = False
-        for ds in DATASETS:
-            for pref in sorted(self.store.list_prefixes(f"{self.cfg.raw_prefix}/{ds}/")):
-                m = _DAY.search(pref)
-                if not m:
-                    continue
-                day = m.group(1)
+def compact_days(raw_dir: Path, today: date | None = None) -> CompactStats:
+    raw_dir = Path(raw_dir)
+    today = today or utc_today()
+    stats = CompactStats()
+    for ds in DATASETS:
+        for day_dir in sorted((raw_dir / ds).glob("dt=*")):
+            if not day_dir.is_dir():
+                continue
+            day = day_dir.name[3:]
+            try:
                 d = date.fromisoformat(day)
-                if d >= today:
-                    continue  # incomplete day: stays in raw
-                entry = manifest["days"].get(f"{ds}/{day}")
-                if entry and (today - d).days > self.relist_days and not rescan_all:
-                    stats.skipped_old += 1
-                    continue
-                objs = [o for o in self.store.list(pref) if ".jsonl" in o.key]
-                if not objs:
-                    continue
-                n, nbytes = len(objs), sum(o.size for o in objs)
-                if entry and entry["n_source"] == n and entry["source_bytes"] == nbytes:
-                    stats.unchanged += 1
-                    continue
+            except ValueError:
+                continue
+            if d >= today:
+                stats.skipped_today += 1
+                continue
+            sources_file = day_dir / SOURCES
+            merged: list[str] = (json.loads(sources_file.read_text(encoding="utf-8"))
+                                 if sources_file.exists() else [])
+            files = sorted(p for p in day_dir.rglob("*") if _is_source(p))
+            by_rel = {p.relative_to(day_dir).as_posix(): p for p in files}
+            new = [rel for rel in by_rel if rel not in merged]
+            if new:
                 rows: list[dict[str, Any]] = []
-                for o in sorted(objs, key=lambda o: o.key):
-                    rows += parse_jsonl(self.store.get(o.key), o.key)
-                stats.rows_in += len(rows)
+                target = day_dir / COMPACTED
+                if target.exists():
+                    rows += read_rows(target)
+                for rel in new:
+                    rows += read_rows(by_rel[rel])
                 if ds == "arrivals":
                     rows = aggregate_arrivals(rows)
-                body = encode_compacted(rows)
-                self.store.put(self.compacted_key(ds, day), body)
-                manifest["days"][f"{ds}/{day}"] = {
-                    "n_source": n, "source_bytes": nbytes, "rows": len(rows),
-                    "bytes": len(body), "compacted_at": self.now().isoformat(timespec="seconds")}
-                stats.compacted.append(f"{ds}/{day}")
-                stats.bytes_out += len(body)
-                changed = True
-        if changed:
-            self._save_manifest(manifest)
-        return stats
-
-    # ---- build input --------------------------------------------------------------------
-    def fetch_for_build(self, dest: Path, workers: int = 8) -> dict[str, int]:
-        """Download everything dbt needs into ``dest/raw``: all compacted days, plus the raw
-        files of days that are not compacted (normally just today)."""
-        dest = Path(dest)
-        manifest = self.load_manifest()
-        wanted: list[tuple[str, Path]] = []
-        cp = f"{self.cfg.compacted_prefix}/"
-        for o in self.store.list(cp):
-            if o.key.endswith("/compacted.jsonl.gz"):
-                wanted.append((o.key, dest / "raw" / o.key[len(cp):]))
-        n_compacted = len(wanted)
-        for ds in DATASETS:
-            for pref in self.store.list_prefixes(f"{self.cfg.raw_prefix}/{ds}/"):
-                m = _DAY.search(pref)
-                if not m or f"{ds}/{m.group(1)}" in manifest["days"]:
-                    continue
-                for o in self.store.list(pref):
-                    if ".jsonl" in o.key:
-                        wanted.append((o.key, dest / "raw" / o.key[len(self.cfg.raw_prefix) + 1:]))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(lambda kd: self.store.download(*kd), wanted))
-        return {"compacted_files": n_compacted, "raw_files": len(wanted) - n_compacted}
+                tmp = day_dir / "_tmp-compact.partial"
+                tmp.write_bytes(encode_rows(rows))
+                os.replace(tmp, target)
+                merged = sorted({*merged, *new})
+                tmp = day_dir / "_tmp-sources.partial"
+                tmp.write_text(json.dumps(merged), encoding="utf-8")
+                os.replace(tmp, sources_file)
+                stats.files_merged += len(new)
+                stats.days_compacted.append(f"{ds}/{day}")
+            for rel, p in by_rel.items():  # only files already recorded as merged
+                if rel in merged:
+                    p.unlink()
+                    stats.files_removed += 1
+            for sub in sorted((x for x in day_dir.glob("hour=*") if x.is_dir()), reverse=True):
+                if not any(sub.rglob("*")):
+                    shutil.rmtree(sub)
+    return stats

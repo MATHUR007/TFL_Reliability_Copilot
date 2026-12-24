@@ -80,11 +80,9 @@ def cloud_state():
 
 def pick_source():
     if CLOUD:
-        from tfl_copilot.cloud.r2 import ConfigError
-
         try:
             state = cloud_state()
-        except ConfigError as exc:
+        except remote_db.ConfigError as exc:
             st.error(f"The app is not configured for cloud mode: {exc}")
             st.stop()
         except remote_db.RemoteUnavailable as exc:

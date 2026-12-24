@@ -5,15 +5,14 @@ description = "TfL reliability data pipeline, risk model and text-to-SQL agent (
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [
-    # the core is deliberately tiny: it is all the cloud collector needs. Everything else lives
-    # in dependency groups (below) so GitHub Actions jobs install only what they use.
+    # the core is deliberately tiny: it is all the cloud collector needs (it installs no
+    # group at all). Everything else lives in dependency groups (below) so GitHub Actions jobs
+    # install only what they use.
     "requests>=2.32",
     "python-dotenv>=1.0",
 ]
 
 [dependency-groups]
-# raw-file storage on Cloudflare R2 / any S3-compatible bucket
-collector = ["boto3>=1.35"]
 # DuckDB + dbt + the risk model
 warehouse = [
     "duckdb>=1.1",
@@ -22,7 +21,6 @@ warehouse = [
     "dbt-core>=1.9",
     "dbt-duckdb>=1.9",
     "scikit-learn>=1.5",
-    "boto3>=1.35",
 ]
 # dashboard + SQL agent
 app = [
@@ -34,7 +32,6 @@ app = [
     "streamlit>=1.40",
     "altair>=5.4",
     "groq>=1.7.0",
-    "boto3>=1.35",
 ]
 dev = [
     "pytest>=8",
@@ -46,8 +43,8 @@ dev = [
 
 [tool.uv]
 # plain `uv sync` installs everything for local development; the cloud workflows opt out with
-# `--no-default-groups --group collector` (etc.).
-default-groups = ["dev", "collector", "warehouse", "app"]
+# `--no-default-groups --group warehouse` (etc.).
+default-groups = ["dev", "warehouse", "app"]
 
 [project.scripts]
 tfl-collect = "tfl_copilot.collector.cli:main"
