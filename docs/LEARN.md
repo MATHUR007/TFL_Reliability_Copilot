@@ -25,6 +25,9 @@ TfL API -> collector -> raw files (JSONL) -> DuckDB + dbt marts -> dashboard
                                                    |-> read-only SQL agent (Groq LLM) -> eval
 ```
 
+In the cloud the same pipeline runs on GitHub Actions (section 11): raw files live on a `data` branch
+and the dashboard downloads a small published database.
+
 Two worlds never mix: `data/` (real) and `data_synthetic/` (generated for tests and demos). Each has
 its own raw files, its own DuckDB file and its own reports folder. The dashboard shows a banner
 whenever it is looking at synthetic data, and the warehouse stamps a `data_origin` table so the app
@@ -397,6 +400,91 @@ tools, less control and not code-reviewable); Plotly Dash.
 2. *What would you add next?* A real-data eval and model results after weeks of collection; Parquet for
    the curated layer; alerting on collector gaps; paraphrase sets in the eval; a FastAPI + React front end.
 
+## 11. The cloud stage: GitHub Actions + a git data branch + Streamlit Community Cloud
+
+**Problem.** The laptop collector slept: in a real 70-hour span it logged only about 10 hours of status
+data (gaps of 45 h, 12 h, 3 h). A public live link also needs something that is always on.
+
+**What was built** (setup in [`DEPLOY.md`](DEPLOY.md)):
+1. **Collector as a scheduled workflow** (`.github/workflows/collect.yml`): cron every ~10 minutes
+   (off the top of the hour, because GitHub delays and drops jobs most there), runs
+   `tfl-collect --once`, writes gzip files into a checkout of the `data` branch and pushes one commit.
+   A `concurrency` group means runs never overlap; the push helper (`cloud/gitdata.py`) rebases and
+   retries if another job pushed first. Only the core dependencies are installed (no dbt) so a run takes
+   about a minute.
+2. **The `data` branch** is an *orphan* branch: it shares no history with `main`, so `main` stays a clean
+   code history. Files are tiny gzip JSONL, one per poll and dataset. Arrivals are reduced to per-line
+   counts *at collection time* because the warehouse only ever used counts (see below).
+3. **Daily compaction** (`cloud/compact.py`): once a UTC day is complete, its ~340 tiny files are merged
+   into one file per dataset. Idempotent and crash-safe through a `compacted.sources.json` list; today's
+   files are never touched.
+4. **Warehouse workflow** (every 3 hours): clone `data` (depth 1), compact, run dbt **with its tests**,
+   train the risk model if there is enough data, export only the `marts` + stamps into a small DuckDB, and
+   upload it to a GitHub **Release** asset, replacing the old one. If a dbt test fails nothing is
+   published.
+5. **Dashboard in cloud mode** (`TFL_MODE=cloud`): downloads `latest.json` (a tiny pointer with the file's
+   sha256), fetches the database only when the hash changed, verifies it, caches for 10 minutes. No
+   secrets are needed to read it because the repository is public.
+6. **Public chat protection** (`agent/limits.py`): per-visitor limits (salted hashes, never raw IPs), a
+   global daily budget in model calls *and* tokens set below Groq's free-tier limits, reservation before
+   each question so concurrent users cannot overshoot, a friendly message at the cap, and **prepared
+   questions** (vetted SQL, no model) that always work.
+
+**Honesty about gaps.** GitHub's schedule is best-effort. The warehouse already treated missing polls as
+*unobserved* time (a poll vouches for at most 15 minutes), so a skipped run lowers the coverage
+percentage instead of inventing "no disruption". The dashboard says this in a banner.
+
+**Why a git branch instead of a bucket (prototype trade-offs).**
+
+| | git `data` branch | S3 / R2 bucket |
+|---|---|---|
+| Cost / accounts | free, nothing new | free tier but needs a card on file for R2 / AWS |
+| Secrets | none (built-in per-run token) | access keys to create, store, rotate |
+| History / audit | every poll is a commit | versioning optional, extra cost |
+| Size | recommended under 1 GB per repo; history never shrinks | effectively unlimited |
+| Write rate | ~150 commits a day is fine; much faster is not | thousands of PUTs per second |
+| Concurrency | one writer at a time with retry | many writers |
+| Privacy | public | private by default |
+
+Switch to a bucket when you need more than a few GB, faster polling, private data or many writers. The
+collector already has `S3Store(endpoint_url=...)` as that upgrade path (tested with a fake client only).
+
+**Why a Release asset for the database but a commit for raw files?** Raw files are tiny, append-only and
+valuable history. The database is a few MB that is *replaced* every build; committing it eight times a
+day would add tens of MB a day to history forever. GitHub documents no size or bandwidth limit on release
+assets (each file under 2 GiB).
+
+**Why does git history matter for compaction?** Deleting files in a later commit shrinks the working tree
+and the time to clone, but old blobs stay in history. So compaction keeps the tree flat; the history grows
+at the data rate (about 6 MB a month measured) and can be squashed by recreating the orphan branch.
+
+**Why were arrivals thinned?** Raw arrival predictions were the bulk of the data (measured on the local run: about 2 MB per
+arrivals poll uncompressed, ~100 KB gzipped, versus ~8 KB for a status poll), yet only two numbers per line and poll reach any mart (predictions and distinct vehicles). They are
+now stored as those two numbers per (poll, line) (`pre_n_predictions`, `pre_n_vehicles`), polled every
+~30 minutes instead of every 10. A test builds the marts from the compacted, aggregated cloud files and
+checks every mart equals the marts built from the original raw files.
+
+**Why does the Streamlit entrypoint live in `deploy/streamlit/`?** Community Cloud picks the first
+dependency file it finds, starting next to the entrypoint, and prefers `uv.lock`. The root `uv.lock` has
+the whole dev stack. A small `requirements.txt` next to a small entrypoint file gives a lean install.
+
+**Likely questions**
+1. *Why not a database or a bucket?* For a prototype nothing beats zero accounts and zero secrets; I know
+   exactly when to move (table above) and the storage interface already allows it.
+2. *What happens when GitHub skips or delays a run?* A gap in observed time, which the metrics already
+   handle; coverage is displayed, never hidden. Runs are idempotent and independent, so late runs are fine.
+3. *How do you stop two jobs corrupting the branch?* Concurrency groups, additive unique file names,
+   fetch + rebase + retry on rejected pushes, and compaction that records what it merged.
+4. *How do you stop the public chat from burning your API key?* Per-visitor and global caps below the
+   provider's free limits, reserved before the call, with prepared no-AI questions as fallback; the SQL
+   guard and read-only executor are unchanged, so visitor input is still untrusted.
+5. *What are the security choices in the workflows?* Least-privilege `permissions`, actions pinned to
+   commit SHAs, no `pull_request_target`, secrets only through `env`, token passed to git via environment
+   (not command line) and masked, no secret in any file; tests assert these.
+6. *What can fail that you could not test?* The real scheduler (delays, the 60-day inactivity pause), real
+   Streamlit Community Cloud builds, and the `gh release` upload against real GitHub; everything else was
+   run against a local bare git repository and a local web server.
+
 ---
 
 ## Glossary
@@ -407,4 +495,6 @@ tools, less control and not code-reviewable); Plotly Dash.
 - **PR-AUC** - area under the precision-recall curve; good for rare events.
 - **purge gap** - rows deliberately dropped between train/validation/test so labels cannot overlap.
 - **text-to-SQL** - translating a question into a database query.
+- **orphan branch** - a git branch with no shared history, used here for the `data` branch.
+- **compaction** - merging many small files into one so the working tree stays small.
 - **list-price equivalent** - tokens x the published price, even if the free tier means you pay nothing.

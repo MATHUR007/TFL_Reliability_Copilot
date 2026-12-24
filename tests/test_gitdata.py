@@ -161,3 +161,17 @@ def test_error_messages_never_contain_the_token(tmp_path, remote):
         commit_and_push(d, "m", token="tok-SECRET", sleep=lambda s: None)
     assert "tok-SECRET" not in str(e.value)
     assert Path(d / ".git" / "config").read_text().count("tok-SECRET") == 0
+
+
+def test_base64_token_is_masked_in_actions_logs_only_there(capsys, monkeypatch):
+    import base64
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    gitdata.mask_in_actions_logs("https://github.com/o/r.git", "tok-SECRET")
+    out = capsys.readouterr().out
+    assert out.startswith("::add-mask::")
+    assert base64.b64decode(out.split("::add-mask::")[1].strip()) == b"x-access-token:tok-SECRET"
+    gitdata.mask_in_actions_logs("https://example.com/o/r.git", "tok-SECRET")
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    gitdata.mask_in_actions_logs("https://github.com/o/r.git", "tok-SECRET")
+    assert capsys.readouterr().out == ""

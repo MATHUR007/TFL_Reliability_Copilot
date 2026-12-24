@@ -50,12 +50,17 @@ def latest_poll(data_dir: Path) -> datetime | None:
 
 
 def cmd_data_sync(ns: argparse.Namespace) -> int:
-    how = gitdata.ensure_checkout(Path(ns.dir), _remote(ns), ns.branch, _token())
+    remote = _remote(ns)
+    gitdata.mask_in_actions_logs(remote, _token())
+    how = gitdata.ensure_checkout(Path(ns.dir), remote, ns.branch, _token())
     print(f"data branch '{ns.branch}': {how} in {ns.dir}")
     return 0
 
 
 def cmd_data_push(ns: argparse.Namespace) -> int:
+    if ns.remote or _token():
+        gitdata.mask_in_actions_logs(ns.remote or gitdata.run_git(
+            ["remote", "get-url", "origin"], cwd=Path(ns.dir)).stdout.strip(), _token())
     out = gitdata.commit_and_push(Path(ns.dir), ns.message, ns.remote, ns.branch, _token())
     print(f"data branch: {out}")
     return 0

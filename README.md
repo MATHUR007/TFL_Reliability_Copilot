@@ -1,5 +1,8 @@
 # London Transport Reliability Copilot
 
+**Live dashboard: _add your Streamlit link here after deploying (see [`docs/DEPLOY.md`](docs/DEPLOY.md))_**  
+[![Collector](../../actions/workflows/collect.yml/badge.svg)](../../actions/workflows/collect.yml) [![Warehouse](../../actions/workflows/warehouse.yml/badge.svg)](../../actions/workflows/warehouse.yml)
+
 A data pipeline, warehouse, risk model, dashboard and natural-language SQL agent for London's Tube,
 Elizabeth line, DLR and Overground, built on the public TfL API.
 
@@ -12,8 +15,10 @@ Elizabeth line, DLR and Overground, built on the public TfL API.
 
 ## What it does
 
-1. **Collector** polls TfL every 5 minutes (line status for 19 lines, plus arrival predictions) and
-   writes immutable, partitioned raw files. Retries, back-off, rate-limit respect, UTC timestamps.
+1. **Collector** polls TfL (line status for 19 lines, plus arrival predictions) and writes immutable,
+   partitioned raw files. Retries, back-off, rate-limit respect, UTC timestamps. Runs on your laptop
+   every 5 minutes, **or in the cloud for free**: a scheduled GitHub Actions job (about every 10
+   minutes) that stores the raw files on a separate `data` branch of this repository.
 2. **Warehouse** (DuckDB + dbt) turns raw files into reliability tables by line / hour / day and
    disruption events. Time is weighted by what was actually *observed*; collection gaps are shown as
    unobserved, not guessed; "Service Closed" is not a disruption; times are in London time.
@@ -41,6 +46,23 @@ flowchart LR
     AG --> EVAL["Eval harness<br/>122 questions, resumable"]
     SYN -.-> EVAL
 ```
+
+### Cloud deployment (free, no card): GitHub Actions + `data` branch + Streamlit Community Cloud
+
+```mermaid
+flowchart LR
+    TfL[("TfL API")] -->|"every ~10 min"| C["Actions: Collector<br/>tfl-collect --once"]
+    C -->|"1 commit per poll"| D[("branch data<br/>raw/*.jsonl.gz")]
+    D --> W["Actions: Warehouse, every 3 h<br/>compact, dbt + tests, risk model"]
+    W -->|"daily compaction commit"| D
+    W -->|"overwritten each build"| R[("Release data-latest<br/>dashboard.duckdb")]
+    R -->|"anonymous HTTPS, 10 min cache"| S["Streamlit Community Cloud<br/>chat limits + prepared questions"]
+    G["Groq key in Streamlit secrets"] <--> S
+```
+
+GitHub's scheduler is best-effort, so some polls arrive late or not at all: those periods appear as
+**unobserved** in the warehouse and in the dashboard's coverage figures, never as "no disruption".
+Step-by-step setup (GitHub settings, optional TfL key, Streamlit): **[`docs/DEPLOY.md`](docs/DEPLOY.md)**.
 
 ## Quick start (Windows, PowerShell)
 
@@ -131,7 +153,8 @@ VS Code: `Terminal > Run Task...` lists every command above; `Run and Debug` has
 
 ```
 src/tfl_copilot/
-  collector/   TfL client, polling, raw storage (local + S3 interface)
+  collector/   TfL client, polling, raw storage (local files; optional S3 interface)
+  cloud/       data-branch git helpers, daily compaction, publish + remote DB loader, `tfl-cloud` CLI
   warehouse/   dbt runner (dbtRunner), data-origin stamp
   agent/       sql_guard, executor, LangGraph graph, LLM provider (Groq), schema prompt
   ml/          train.py (baselines, time split, refusal)
@@ -139,6 +162,8 @@ src/tfl_copilot/
   dashboard/   Streamlit app, Altair charts, theme, data access
 dbt_project/   staging / intermediate / marts / ml models, macros, tests, seeds
 tests/         pytest suite     scripts/   helper scripts     docs/LEARN.md   learn each stage
+.github/workflows/   ci.yml (tests), collect.yml (cloud collector), warehouse.yml (cloud build)
+deploy/streamlit/    Streamlit Community Cloud entrypoint + lean requirements.txt   docs/DEPLOY.md  setup guide
 ```
 
 **New to the project? Read [`docs/LEARN.md`](docs/LEARN.md)** - what each tool is, why it was chosen,
@@ -158,7 +183,9 @@ the alternatives, and likely interview questions.
 | Groq API (`groq` SDK), `openai/gpt-oss-120b` | free-tier LLM with JSON-schema outputs; behind a small provider interface |
 | Streamlit + Altair | fast, testable data app; declarative charts |
 | pytest, ruff, uv | tests, lint, reproducible environments |
-| GitHub Actions | CI with no secrets (fake model, synthetic data) |
+| GitHub Actions | CI with no secrets (fake model, synthetic data) **and** the free 24/7 collector and warehouse jobs |
+| git `data` branch + GitHub Release | prototype-grade storage with no card: raw files on an orphan branch, the small dashboard database as an overwritten release asset |
+| Streamlit Community Cloud | free public hosting of the dashboard, with per-visitor and daily limits on the chat box |
 
 ## Limitations and honest notes
 
@@ -172,7 +199,10 @@ the alternatives, and likely interview questions.
 * **Real LLM results do not exist yet**: the Groq path is covered by tests with a fake SDK client but
   has not been run against Groq without a key. Free-tier limits and model names were taken from Groq's
   docs on 2026-12-21 and can change; the model is one environment variable.
-* **S3 storage** is tested only with a fake client, not against AWS.
+* **Cloud mode** was verified here without any real GitHub or Streamlit account: workflow commands ran
+  against a local bare git repository, and the dashboard against a local web server. Scheduling delays,
+  the 60-day inactivity rule and the real Streamlit build are not verifiable offline (see `docs/DEPLOY.md`).
+* **S3 storage** (the upgrade path when git stops being enough) is tested only with a fake client.
 * **Light theme only** for the dashboard.
 * **Not a commercial service**: TfL data is used under TfL's open data terms; check them before
   redistributing anything.

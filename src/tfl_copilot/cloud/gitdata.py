@@ -48,6 +48,15 @@ def auth_env(remote: str, token: str | None) -> dict[str, str]:
     return env
 
 
+def mask_in_actions_logs(remote: str, token: str | None) -> None:
+    """Tell GitHub Actions to hide the base64 form of the token in logs, as actions/checkout
+    does. GitHub masks the raw token automatically, but not its base64 encoding."""
+    if token and os.environ.get("GITHUB_ACTIONS") == "true" and remote.startswith(
+            "https://github.com/"):
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        print(f"::add-mask::{basic}", flush=True)
+
+
 def run_git(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None,
             check: bool = True) -> subprocess.CompletedProcess:
     full_env = {**os.environ, **(env or {})}
