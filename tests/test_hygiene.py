@@ -7,6 +7,7 @@ file itself contains none.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -46,14 +47,31 @@ def text(p: Path) -> str:
     return p.read_text(encoding="utf-8", errors="ignore")
 
 
-def own_identifiers() -> set[str]:
-    ids = {Path.home().name}
-    for key in ("user.name", "user.email"):
-        v = git("config", "--get", key).strip()
+# Account names that identify a machine or a service, not a person. GitHub's hosted runners log
+# in as "runner", an ordinary word in this code base ("dbt runner", "GitHub-hosted runners").
+GENERIC_NAMES = {"users", "admin", "gmail", "user", "runner", "runneradmin", "ubuntu", "vscode"}
+
+
+def identifiers_from(os_user: str, git_values: list[str]) -> set[str]:
+    ids = {os_user}
+    for v in git_values:
         if v:
             ids.add(v)
             ids.update(w for w in re.split(r"[\s@.]+", v) if len(w) >= 5)
-    return {i for i in ids if len(i) >= 5 and i.lower() not in {"users", "admin", "gmail", "user"}}
+    return {i for i in ids if len(i) >= 5 and i.lower() not in GENERIC_NAMES}
+
+
+def own_identifiers() -> set[str]:
+    return identifiers_from(Path.home().name, [git("config", "--get", key).strip()
+                                               for key in ("user.name", "user.email")])
+
+
+def test_identifier_discovery_keeps_people_and_drops_service_accounts():
+    assert identifiers_from("runner", ["", ""]) == set()
+    assert identifiers_from("Runner", []) == set()
+    found = identifiers_from("jsmith", ["Jane Smithson", "jane.s@example.com"])
+    assert {"jsmith", "Jane Smithson", "Smithson", "jane.s@example.com"} <= found
+    assert identifiers_from("runner", ["Jane Smithson"]) == {"Jane Smithson", "Smithson"}
 
 
 def test_no_credential_shaped_strings_in_committable_files():
@@ -64,6 +82,8 @@ def test_no_credential_shaped_strings_in_committable_files():
 
 def test_no_personal_identifiers_in_committable_files():
     ids = own_identifiers()
+    if not ids and os.environ.get("CI"):
+        pytest.skip("CI service account with no git identity: no personal details to look for")
     assert ids, "could not determine identifiers to look for"
     hits = [f"{p.relative_to(ROOT)}" for p in committable_files()
             if any(i.lower() in text(p).lower() for i in ids)]

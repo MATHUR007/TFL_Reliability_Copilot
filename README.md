@@ -17,8 +17,9 @@ Elizabeth line, DLR and Overground, built on the public TfL API.
 
 1. **Collector** polls TfL (line status for 19 lines, plus arrival predictions) and writes immutable,
    partitioned raw files. Retries, back-off, rate-limit respect, UTC timestamps. Runs on your laptop
-   every 5 minutes, **or in the cloud for free**: a scheduled GitHub Actions job (about every 10
-   minutes) that stores the raw files on a separate `data` branch of this repository.
+   every 5 minutes, **or in the cloud for free**: long-running GitHub Actions jobs (about 5.5 hours
+   each, one poll every 5 minutes) that store the raw files on a separate `data` branch of this
+   repository.
 2. **Warehouse** (DuckDB + dbt) turns raw files into reliability tables by line / hour / day and
    disruption events. Time is weighted by what was actually *observed*; collection gaps are shown as
    unobserved, not guessed; "Service Closed" is not a disruption; times are in London time.
@@ -51,8 +52,8 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    TfL[("TfL API")] -->|"every ~10 min"| C["Actions: Collector<br/>tfl-collect --once"]
-    C -->|"1 commit per poll"| D[("branch data<br/>raw/*.jsonl.gz")]
+    TfL[("TfL API")] -->|"every 5 min"| C["Actions: Collector<br/>tfl-cloud collect, ~5.5 h per run"]
+    C -->|"commit about every 30 min"| D[("branch data<br/>raw/*.jsonl.gz")]
     D --> W["Actions: Warehouse, every 3 h<br/>compact, dbt + tests, risk model"]
     W -->|"daily compaction commit"| D
     W -->|"overwritten each build"| R[("Release data-latest<br/>dashboard.duckdb")]
@@ -60,8 +61,10 @@ flowchart LR
     G["Groq key in Streamlit secrets"] <--> S
 ```
 
-GitHub's scheduler is best-effort, so some polls arrive late or not at all: those periods appear as
+GitHub's scheduler is best-effort, so there are periods when no run is active: those appear as
 **unobserved** in the warehouse and in the dashboard's coverage figures, never as "no disruption".
+Running a collector like this on hosted runners is a prototype choice with limits (GitHub's terms, gaps);
+the proper long-term fix is a small always-on server.
 Step-by-step setup (GitHub settings, optional TfL key, Streamlit): **[`docs/DEPLOY.md`](docs/DEPLOY.md)**.
 
 ## Quick start (Windows, PowerShell)
@@ -183,7 +186,7 @@ the alternatives, and likely interview questions.
 | Groq API (`groq` SDK), `openai/gpt-oss-120b` | free-tier LLM with JSON-schema outputs; behind a small provider interface |
 | Streamlit + Altair | fast, testable data app; declarative charts |
 | pytest, ruff, uv | tests, lint, reproducible environments |
-| GitHub Actions | CI with no secrets (fake model, synthetic data) **and** the free 24/7 collector and warehouse jobs |
+| GitHub Actions | CI with no secrets (fake model, synthetic data) **and** the free collector and warehouse jobs |
 | git `data` branch + GitHub Release | prototype-grade storage with no card: raw files on an orphan branch, the small dashboard database as an overwritten release asset |
 | Streamlit Community Cloud | free public hosting of the dashboard, with per-visitor and daily limits on the chat box |
 
@@ -199,9 +202,10 @@ the alternatives, and likely interview questions.
 * **Real LLM results do not exist yet**: the Groq path is covered by tests with a fake SDK client but
   has not been run against Groq without a key. Free-tier limits and model names were taken from Groq's
   docs on 2026-12-21 and can change; the model is one environment variable.
-* **Cloud mode** was verified here without any real GitHub or Streamlit account: workflow commands ran
-  against a local bare git repository, and the dashboard against a local web server. Scheduling delays,
-  the 60-day inactivity rule and the real Streamlit build are not verifiable offline (see `docs/DEPLOY.md`).
+* **Cloud coverage is partial.** From 21 to 30 December 2026 under 10% of the time was observed (the
+  first cloud collector did one poll per scheduled run, and GitHub ran few of them). Long-running
+  collector runs replace it; they are tested against a local bare git repository, and their real
+  coverage has to be read from the dashboard after a few days. See `docs/DEPLOY.md`.
 * **S3 storage** (the upgrade path when git stops being enough) is tested only with a fake client.
 * **Light theme only** for the dashboard.
 * **Not a commercial service**: TfL data is used under TfL's open data terms; check them before

@@ -12,8 +12,8 @@ Limits change; re-check them before relying on this long term.
 
 ```mermaid
 flowchart LR
-    TfL[("TfL API")] -->|"every ~10 min"| C["GitHub Actions: Collector<br/>(tfl-collect --once)"]
-    C -->|"git push, 1 commit per poll"| D[("branch 'data'<br/>raw/*.jsonl.gz")]
+    TfL[("TfL API")] -->|"every 5 min"| C["GitHub Actions: Collector<br/>(tfl-cloud collect, ~5.5 h per run)"]
+    C -->|"git push about every 30 min"| D[("branch 'data'<br/>raw/*.jsonl.gz")]
     D --> W["GitHub Actions: Warehouse (every 3 h)<br/>compact, dbt + tests, risk model"]
     W -->|"git push, once a day"| D
     W -->|"upload, overwritten each build"| R[("Release 'data-latest'<br/>dashboard.duckdb + latest.json")]
@@ -98,13 +98,40 @@ polls returned `200`. Register for a key at <https://api-portal.tfl.gov.uk/> if 
    **I understand my workflows, go ahead and enable them**.
 2. Left list: **Collector**. Click **Run workflow** (right side), keep branch `main`, click the green
    **Run workflow** button. Refresh after a few seconds.
-3. Open the run. About one minute later all steps should be green. The step **Check out the data
-   branch** says `created` on the very first run (it creates the `data` branch itself, as an orphan
-   branch with a README); the last step prints `pushed`.
-4. Check: repo page, branch dropdown (left, says `main`), choose **data**. You should see `README.md`
-   and `raw/`. Open `raw/line_status/...`: one `.jsonl.gz` file per poll.
-5. Done: GitHub now starts it by itself roughly every 10 minutes. The first scheduled run can take 10-20
-   minutes to appear (see section 9 for delays).
+3. Open the run. It **stays yellow (running) for about 5.5 hours**; that is normal. The step **Check
+   out the data branch** says `created` on the very first run (it creates the `data` branch itself, as
+   an orphan branch with a README). The long step logs one line per poll, every 5 minutes.
+4. Check after a minute: repo page, branch dropdown (left, says `main`), choose **data**. The first
+   poll is pushed at once, then about every 30 minutes. Open `raw/line_status/...`: one `.jsonl.gz`
+   file per poll. You can close the browser and shut your laptop: it runs on GitHub.
+5. Done: the cron asks GitHub to start it **hourly**, and only one run is active at a time (see "How
+   the long runs work" below). GitHub often starts scheduled runs hours late.
+
+### How the long runs work
+
+* One run polls every 5 minutes for 330 minutes (a hosted job may run at most 360). To change it for
+  a manual run, type another number in **Run workflow > duration_minutes** (at most 340).
+* It commits and pushes after the first poll, then about every 30 minutes, and at the end, so a run
+  that is killed loses at most about 30 minutes of data.
+* `concurrency: {group: collector, cancel-in-progress: false}`: a trigger that arrives while a run is
+  active waits, and starts when that run ends. GitHub keeps **only one pending run per group**: a
+  newer trigger cancels the older pending one. A run listed as **cancelled** that never started is
+  therefore normal.
+* **Cancel workflow** on a running Collector is safe: the collector gets the stop signal, pushes, and a
+  final `if: always()` step pushes anything still left.
+* A change to the workflow takes effect from the next run. A run already going keeps the old code.
+
+**Gaps will not disappear.** A run covers 5.5 hours and then needs another start. Replaying the 24
+scheduled start times GitHub actually delivered from 24 to 30 December 2026 (between 3.4 and 10.6 hours
+apart) gives about **88% coverage** with gaps of up to about 5 hours. That is an estimate from the old
+ten-minute cron, not a measurement of the new hourly one: check "Data quality" after a few days.
+
+**Read this before relying on it.** GitHub's terms for Actions prohibit activity that puts a burden on
+their servers out of proportion to the benefit, and, on GitHub-hosted runners, activity unrelated to
+producing, testing, deploying or publishing the repository's software. A collector that runs most of
+the day is a grey area that GitHub may limit or disable (jobs terminated, repository or account
+restricted). It is acceptable to treat this as a short prototype; for long-term collection move to an
+always-on server (LEARN.md, section 11). Source: section 10.
 
 ## 5. Upload the data your laptop already collected (one-off)
 
@@ -180,7 +207,7 @@ at most 60 model calls / 120,000 tokens per day (below Groq's free-tier daily li
 **prepared questions** (fixed SQL, no AI) always work. Counters live in memory, so they reset when the
 app restarts or sleeps; Groq's own limit still applies after that.
 
-**Why the database is a release asset and not a commit:** a 3 MB binary rebuilt 8 times a day, if
+**Why the database is a release asset and not a commit:** a 3 MB binary rebuilt up to 8 times a day, if
 committed, adds roughly 25 MB a day to git history permanently (deleting a file later does not remove
 it from history). A release asset is replaced in place and lives outside git history.
 
@@ -188,51 +215,66 @@ it from history). A release asset is replaced in place and lives outside git his
 
 | Question | Where to look |
 |---|---|
-| Is the collector running? | Repo > **Actions** > **Collector**: a green run roughly every 10-15 min. |
-| How fresh is the data? | Dashboard overview tile "Data freshness" (newest poll and how old the build is). Or the last step of a Warehouse run: `last poll: ... (N min ago)`. |
-| Is the data branch growing sanely? | Repo > branch `data` > commits; expect about one a poll. |
+| Is the collector running? | Repo > **Actions** > **Collector**: usually one run is in progress (yellow) and finished runs are green, each about 5.5 hours long. |
+| How fresh is the data? | Dashboard tile "Data freshness". Or a Warehouse run's **Summary** page: "Data freshness: fresh / old / STUCK" with the time of the newest poll. |
+| How much was observed? | Dashboard > **Data quality**: one bar per London day, with the percentage observed. A day with no polls is 0%. |
+| Is the data branch growing sanely? | Repo > branch `data` > commits: about two an hour while a run is active. |
 | Did a build fail? | **Actions > Warehouse**: a red run. GitHub emails you about failed runs. |
 | What did TfL return? | Collector run annotations; the poll-log query in section 3. |
-| Dashboard stale? | It re-checks `latest.json` every 10 minutes. A banner appears if the published build is over 9 hours old. |
+| Dashboard stale? | It re-checks `latest.json` every 10 minutes. A banner appears if the published build is over 9 hours old or the newest poll is over 8 hours old. |
+
+**When does a Warehouse run fail for old data?** It always compacts, builds and publishes first; old
+data never blocks the dashboard. At the end it checks the age of the newest poll:
+
+* over **90 minutes**: a yellow warning only (a healthy collector pushes every 30 minutes, so no run is
+  active right now);
+* over **8 hours** (480 minutes): the run turns red and GitHub emails you. A run covers 5.5 hours and
+  the longest wait between two starts seen so far was 10.6 hours, which leaves about 5 hours without
+  data in a normal bad case; 8 hours is comfortably past that. To change it: **Settings > Secrets and
+  variables > Actions > Variables > New repository variable**, name `TFL_STALE_FAIL_MINUTES`.
 
 ## 9. What can go wrong, and how you will know
 
 | Symptom | Cause | What to do |
 |---|---|---|
-| Collector runs are late or some are missing | GitHub's scheduler is best-effort: delayed "during periods of high load", jobs may be dropped. | Nothing: missing polls become **unobserved** time and show in "Data quality" (coverage %). Never guessed. |
-| Red Collector run | Push failed repeatedly, or a code error. TfL being down does **not** fail the run (it is recorded in the poll log and shown as a yellow warning). | Open the run log. A `403` push error: redo section 2. |
+| Gaps in coverage | GitHub's scheduler is best-effort: delayed "during periods of high load", jobs may be dropped, so sometimes no run is waiting when one ends. | Nothing: missing polls become **unobserved** time and show in "Data quality". Never guessed. You can click **Run workflow** to fill a gap. |
+| Collector run listed as "cancelled" that never started | A newer trigger replaced it as the one pending run. | Nothing. |
+| Red Collector run | The last push failed, or a code error. TfL being down does **not** fail the run (it is recorded in the poll log and shown as a yellow warning). | Open the run log. A `403` push error: redo section 2. |
 | Emails about failed runs | GitHub notifies you of failed workflow runs. | Expected when something is wrong: this is your alert. |
-| **All scheduled workflows stop after ~60 days** | In a public repo "scheduled workflows are automatically disabled when no repository activity has occurred in 60 days" (GitHub docs). The docs do not define which events count as activity. | The Warehouse workflow has a `keepalive` job that re-enables both scheduled workflows through the API every 3 hours. **It is unverified without a live account that this resets the timer**, and it cannot rescue the case where GitHub disables everything at once. GitHub emails you when it disables a workflow. Cheap insurance: make any small commit to **main** (a README edit) at least every ~6 weeks, and glance at **Actions** monthly. If paused: Actions tab > the workflow > **Enable workflow**. |
+| **All scheduled workflows stop after ~60 days** | In a public repo "scheduled workflows are automatically disabled when no repository activity has occurred in 60 days" (GitHub docs). The docs do not define which events count as activity. | The Warehouse workflow has a `keepalive` job that re-enables both scheduled workflows through the API on every run. **It is unverified that this resets the timer**, and it cannot rescue the case where GitHub disables everything at once. GitHub emails you when it disables a workflow. Cheap insurance: make any small commit to **main** (a README edit) at least every ~6 weeks, and glance at **Actions** monthly. If paused: Actions tab > the workflow > **Enable workflow**. |
 | Dashboard says "not available yet" | No Warehouse run has finished yet, or `TFL_DATA_REPO` in Streamlit secrets is wrong. | Do section 6; check the spelling (`owner/name`). |
-| Dashboard shows old data | Warehouse failing (a dbt test) or workflows paused. | Actions tab. The banner appears after 9 h. |
+| Dashboard shows old data | Collector not running, Warehouse failing (a dbt test) or workflows paused. | Actions tab. |
 | Streamlit app "went to sleep" | Free apps with no traffic for 12 hours sleep; a button wakes them. | Normal. Chat counters reset on restart. |
 | Chat says the shared AI budget is used up | The daily global cap was hit (by design, below Groq's free daily limit). | Resets at 00:00 UTC. Prepared questions still work. |
 
-## 10. Limits and numbers (checked 2026-12-24)
+## 10. Limits and numbers
 
 | Service | Fact | Source (read 2026-12-24) |
 |---|---|---|
 | GitHub Actions | Standard GitHub-hosted runners are free and unlimited for **public** repositories. | docs.github.com/en/actions/concepts/billing-and-usage |
 | GitHub schedule | Shortest interval 5 minutes; runs can be delayed (especially at the start of each hour) and dropped under high load; run only from the default branch; auto-disabled after 60 days without repository activity in public repos. | docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows ; docs.github.com/actions/managing-workflow-runs/disabling-and-enabling-a-workflow |
+| GitHub job time | "Each job in a workflow can run for up to 6 hours of execution time." (read 2026-12-30) | docs.github.com/en/actions/reference/limits |
+| Concurrency | "by default only one run can be pending in a concurrency group, any additional pending runs cancel the previous one" (read 2026-12-30) | docs.github.com/en/actions/concepts/workflows-and-actions/concurrency |
+| Cancelling a run | The runner sends SIGINT to the step's entry process, SIGTERM after 7.5 s, and kills the process tree 2.5 s later; steps with `if: always()` still run (read 2026-12-30) | docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation |
+| Built-in token | Lives until the job ends, at most 6 hours on hosted runners (read 2026-12-30) | docs.github.com/en/actions/concepts/security/github_token |
+| Actions terms | Prohibits activity that burdens the servers disproportionately to the benefit, and, on hosted runners, activity unrelated to the software project (read 2026-12-30) | docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features |
 | Repository size | "We recommend repositories remain small, ideally less than 1 GB, and less than 5 GB is strongly recommended." "Repository health is a function of ... size, commit frequency, contents, and structure." Files over 50 MiB warn, over 100 MiB are blocked. | docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github |
 | Release assets | Each file under 2 GiB; "no limit on the total size of a release, nor bandwidth usage". | docs.github.com/en/repositories/releasing-projects-on-github/about-releases |
 | Streamlit Community Cloud | Dependencies are read from the file next to the entrypoint first, then the repo root (recognised: `uv.lock`, `requirements.txt`, `pyproject.toml`). Apps with no traffic for 12 hours sleep. Resource limits are approximate (about 0.078-2 CPU cores and 690 MB-2.7 GB RAM as documented in Feb 2024; "may change without notice"). | docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/app-dependencies ; docs.streamlit.io (resource limits, app sleep) |
 | Groq free tier | For `openai/gpt-oss-120b`: 10 requests/min, 100 requests/day, 8,000 tokens/min, 200,000 tokens/day. The app caps itself at 60 calls and 120,000 tokens a day. | console.groq.com/docs/rate-limits (read 2026-12-21; your own limits: console.groq.com/settings/limits) |
 
-**How big will the data branch get?** Measured from one real cloud-format poll made on 2026-12-24
-(no TfL key) and your local data: a poll is about 850 bytes (status) + 184 bytes (poll log), plus about
-280 bytes every third poll (arrival counts). At 10-minute cadence that is about **5 MB a month** of
-small files in git history. Daily compaction adds one combined file per dataset per day (measured: a
-day of 103 polls compacts to about 25 KB in total), about **1 MB a month**. So history grows about
-**6 MB a month, roughly 70 MB a year**, and the checked-out tree after compaction only about 1 MB a
-month: far below the recommended 1 GB for many years. **Git history never forgets old blobs**:
-compaction keeps clones and the working tree small but does not shrink history. GitHub's docs also list
-commit frequency as a repository-health factor; this setup makes about 150 small commits a day to a
-side branch, which is common for scheduled scrapers but is the thing to watch if GitHub ever contacts
-you. A lower-commit option is a 30-minute schedule (edit the cron in `collect.yml`).
+**How big will the data branch get?** An estimate from the file sizes on the real `data` branch
+(30 December 2026): a poll is about 2 KB (status) + 160 bytes (poll log), plus a few hundred bytes of
+arrival counts every sixth poll. At one poll every 5 minutes and about 88% coverage that is about
+0.6 MB a day, **roughly 20 MB a month and 250 MB a year** of history including daily compaction. The
+checked-out tree after compaction grows far more slowly. That stays under the recommended 1 GB for
+several years. **Git history never forgets old blobs**: compaction keeps clones and the working tree
+small but does not shrink history. GitHub's docs also list commit frequency as a repository-health
+factor; this setup makes about 50 small commits a day to a side branch.
 
 If the branch ever gets large, recreate it from its current tree (the history of raw polls is not
-precious). Pause both workflows first (Actions > the workflow > **...** > **Disable workflow**), then:
+precious). Pause both workflows first (Actions > the workflow > **...** > **Disable workflow**) and
+cancel any Collector run in progress, then:
 
 ```powershell
 git clone --branch data --single-branch https://github.com/YOUR-USER/YOUR-REPO.git data_squash

@@ -133,7 +133,7 @@ def aggregate_arrivals(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def arrivals_due(now: datetime, every_minutes: int, slot_minutes: int = 10) -> bool:
-    """Stateless thinning for ``--once`` runs (GitHub Actions has no memory between runs).
+    """Stateless thinning: used by ``--once`` runs and by the cloud collector.
 
     Arrivals are fetched in the first ``slot_minutes`` of every ``every_minutes`` window of the
     UTC clock, i.e. in about ``slot_minutes / every_minutes`` of the runs. A delayed run simply

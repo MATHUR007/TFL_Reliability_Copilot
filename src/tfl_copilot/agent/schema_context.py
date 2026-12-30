@@ -28,8 +28,9 @@ TABLE_DOCS = {
                               "is_ongoing.",
     "mart_collection_gaps": "Stretches where data collection paused: gap_start_utc, "
                             "gap_end_utc, gap_minutes, unobserved_minutes, local_date.",
-    "mart_data_coverage_daily": "Per local_date: n_status_polls, covered_minutes, "
-                                "unobserved_minutes, coverage_pct, longest_gap_minutes, "
+    "mart_data_coverage_daily": "Per local_date (every day, also days with no polls): "
+                                "n_status_polls, covered_minutes, unobserved_minutes, "
+                                "coverage_pct (share of the day observed), longest_gap_minutes, "
                                 "failed_status_calls.",
     "mart_service_level_hourly": "Grain: line x local_date x local_hour. avg_vehicles_tracked = "
                                  "average number of distinct vehicles with live predictions "

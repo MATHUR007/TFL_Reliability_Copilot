@@ -71,7 +71,10 @@ models:
     description: Stretches where polling was missing for longer than max_gap_minutes.
 
   - name: mart_data_coverage_daily
-    description: Per London day - polls, observed vs unobserved minutes, coverage %.
+    description: >
+      One row per London day from the first poll to the latest, including days with no polls.
+      coverage_pct = observed share of that day (cut to the collection period);
+      longest_gap_minutes = longest wait between two polls that touches the day.
     columns:
       - name: local_date
         data_tests: [unique, not_null]

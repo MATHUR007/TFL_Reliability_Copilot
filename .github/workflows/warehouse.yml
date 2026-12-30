@@ -1,7 +1,8 @@
 # Cloud warehouse: compacts complete days on the data branch, runs dbt + its tests, trains the
 # risk model (when there is enough data), and publishes ONE small DuckDB file (a release asset)
 # for the dashboard. Nothing is published if a dbt test fails, so the dashboard keeps showing
-# the last good build.
+# the last good build. Old data does NOT stop publishing: freshness is reported at the end, and
+# the run fails only when collection looks stuck.
 name: Warehouse
 
 on:
@@ -49,8 +50,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: uv run --no-sync tfl-cloud publish
-      - name: Fail loudly if the collector has stalled
-        run: uv run --no-sync tfl-cloud status --data-dir data_branch --max-age-minutes 120
+      # Runs after publishing. Warns after 90 minutes (a healthy collector pushes every 30).
+      # Fails after 8 hours: a run covers 5.5 h and the longest start-to-start wait seen so far
+      # was 10.6 h, i.e. about 5 h without data, so older than 8 h means something is broken.
+      # Override with a repository variable TFL_STALE_FAIL_MINUTES.
+      - name: Report data freshness (fails only if collection is stuck)
+        env:
+          STALE_FAIL_MINUTES: ${{ vars.TFL_STALE_FAIL_MINUTES || '480' }}
+        run: >
+          uv run --no-sync tfl-cloud status --data-dir data_branch
+          --warn-age-minutes 90 --max-age-minutes "$STALE_FAIL_MINUTES"
 
   # GitHub disables scheduled workflows in a public repo after 60 days without "repository
   # activity" (docs: Disabling and enabling a workflow). What counts as activity is not defined

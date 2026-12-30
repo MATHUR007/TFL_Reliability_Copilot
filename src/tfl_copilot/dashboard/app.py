@@ -118,10 +118,10 @@ if src.is_synthetic:
     banner("synthetic", "⚠️", "<b>SYNTHETIC DEMO DATA.</b> Computer-generated, not real TfL "
            "observations. Nothing on this page is a finding about London.")
 elif CLOUD:
-    banner("real", "ℹ️", "<b>Real data</b> from the TfL Unified API, collected every ~10 minutes "
-           "by a scheduled GitHub Actions job. GitHub's scheduler is best-effort, so some "
-           "polls are late or missing: those periods are shown as <b>unobserved</b>, never "
-           "guessed.")
+    banner("real", "ℹ️", "<b>Real data</b> from the TfL Unified API, polled every 5 minutes by "
+           "long-running GitHub Actions jobs. GitHub starts them on a best-effort schedule, so "
+           "there are times when no job is running: those periods are shown as "
+           "<b>unobserved</b>, never guessed.")
 else:
     banner("real", "ℹ️", "<b>Real data</b> collected from the TfL Unified API by this project's "
            "collector.")
@@ -219,6 +219,13 @@ with tabs[0]:
     elif not src.is_synthetic and age_min > 15:
         banner("warn", "⚠️", "The collector does not appear to be running (last poll "
                f"{fresh[0]}). Start it: <code>uv run python -m tfl_copilot.collector --loop</code>")
+    if cloud is not None and age_min > 8 * 60:
+        banner("warn", "⚠️", f"The newest poll in this data is {age_min / 60:.0f} hours old. "
+               "The collector may be stopped; the current status below is out of date.")
+    if not src.is_synthetic and coverage_pct < 90:
+        banner("warn", "ⓘ", f"Only <b>{coverage_pct:.0f}%</b> of the time between the first and "
+               "the latest poll was observed. Reliability percentages describe the observed "
+               "time only (see Data quality).")
     if span_days < 7:
         banner("synthetic" if src.is_synthetic else "warn", "ⓘ",
                f"Only {span_days:.1f} days ({span_days * 24:.1f} hours) of data so far. "
@@ -318,7 +325,7 @@ with tabs[2]:
     gp = data.gaps(db)
     c = st.columns(4)
     c[0].markdown(tile("Overall coverage", f"{coverage_pct:.1f}%",
-                       "observed / (observed + gaps)"), unsafe_allow_html=True)
+                       "of the time from first to latest poll"), unsafe_allow_html=True)
     c[1].markdown(tile("Collection gaps", str(len(gp)),
                        f"longest {gp['gap_minutes'].max():.0f} min" if len(gp) else "none"),
                   unsafe_allow_html=True)
@@ -328,7 +335,10 @@ with tabs[2]:
                        "recorded by the collector"), unsafe_allow_html=True)
     st.markdown("##### Coverage by day")
     st.caption("A poll 'speaks for' at most 15 minutes. If the next poll is later than that, "
-               "the rest is a gap and is excluded from every reliability percentage.")
+               "the rest is a gap and is excluded from every reliability percentage. Each bar is "
+               "the share of that London day that was observed; gray is the part nobody watched. "
+               "The first day counts from the first poll and the newest day up to the latest "
+               "poll.")
     if len(cd) >= 1:
         show(charts.coverage_bars(cd))
     table_view(cd)

@@ -33,6 +33,9 @@ Please do not edit it by hand. See `docs/DEPLOY.md` on `main`.
 """
 
 
+GIT_TIMEOUT_S = 120
+
+
 class GitError(RuntimeError):
     pass
 
@@ -60,8 +63,13 @@ def mask_in_actions_logs(remote: str, token: str | None) -> None:
 def run_git(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None,
             check: bool = True) -> subprocess.CompletedProcess:
     full_env = {**os.environ, **(env or {})}
-    cp = subprocess.run(["git", *args], cwd=cwd, env=full_env, capture_output=True, text=True,
-                        encoding="utf-8", errors="replace", check=False)
+    try:
+        cp = subprocess.run(["git", *args], cwd=cwd, env=full_env, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", check=False,
+                            timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        # a hung network call must not freeze the long-running collector
+        raise GitError(f"git {' '.join(args[:3])} timed out after {GIT_TIMEOUT_S}s") from None
     if check and cp.returncode != 0:
         # args and stderr only; the environment (which may hold the token) is never printed
         raise GitError(f"git {' '.join(args[:3])} failed ({cp.returncode}): "
@@ -102,12 +110,28 @@ def ensure_checkout(directory: Path, remote: str, branch: str = DATA_BRANCH,
     return "created"
 
 
+def has_unpushed_commits(directory: Path, branch: str = DATA_BRANCH) -> bool:
+    """True if a commit exists here that the remote has not accepted yet (a failed push)."""
+    def exists(ref: str) -> bool:
+        return run_git(["rev-parse", "--verify", "--quiet", ref], cwd=directory,
+                       check=False).returncode == 0
+
+    if not exists("HEAD"):
+        return False
+    tracking = f"refs/remotes/origin/{branch}"  # git updates it after every successful push
+    if not exists(tracking):
+        return True
+    ahead = run_git(["rev-list", "--count", f"{tracking}..HEAD"], cwd=directory).stdout.strip()
+    return ahead != "0"
+
+
 def commit_and_push(directory: Path, message: str, remote: str | None = None,
                     branch: str = DATA_BRANCH, token: str | None = None, retries: int = 6,
                     sleep: Callable[[float], None] = time.sleep) -> str:
     """Stage everything, commit as the Actions bot, push with rebase-and-retry.
 
-    Returns 'nothing' (no changes, no commit, no push) or 'pushed'. A rejected push means
+    Returns 'nothing' (no changes and no commit left over from a failed push) or 'pushed'.
+    A rejected push means
     another job pushed first: fetch their commits, replay ours on top, try again.
     """
     directory = Path(directory)
@@ -117,10 +141,11 @@ def commit_and_push(directory: Path, message: str, remote: str | None = None,
         remote = run_git(["remote", "get-url", "origin"], cwd=directory).stdout.strip()
     env = auth_env(remote, token)
     run_git(["add", "--all"], cwd=directory)
-    if run_git(["diff", "--cached", "--quiet"], cwd=directory, check=False).returncode == 0:
+    if run_git(["diff", "--cached", "--quiet"], cwd=directory, check=False).returncode != 0:
+        run_git(["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}", "commit",
+                 "--quiet", "-m", message], cwd=directory)
+    elif not has_unpushed_commits(directory, branch):
         return "nothing"
-    run_git(["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}", "commit",
-             "--quiet", "-m", message], cwd=directory)
     last = ""
     for attempt in range(retries):
         cp = run_git(["push", "origin", f"HEAD:refs/heads/{branch}"], cwd=directory, env=env,

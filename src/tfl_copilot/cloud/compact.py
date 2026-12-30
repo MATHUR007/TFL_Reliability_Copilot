@@ -1,8 +1,9 @@
 """Daily compaction of the raw per-poll files in the data branch.
 
-Why: the cloud collector writes ~2-3 tiny gzip files every 10 minutes (one per dataset). Left
-alone that is ~340 files a day: the working tree, ``git clone`` and the dbt glob would all grow
-linearly forever. Once a UTC day is complete, its files are folded into ONE file per dataset:
+Why: the cloud collector writes ~2-3 tiny gzip files every 5 minutes (one per dataset). Left
+alone that is up to ~600 files a day: the working tree, ``git clone`` and the dbt glob would
+all grow linearly forever. Once a UTC day is complete, its files are folded into ONE file per
+dataset:
 
     raw/<dataset>/dt=D/hour=HH/part-*.jsonl.gz   (many tiny files)
         -> raw/<dataset>/dt=D/compacted.jsonl.gz (one file) + compacted.sources.json

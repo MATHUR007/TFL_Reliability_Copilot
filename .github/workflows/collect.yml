@@ -1,21 +1,37 @@
-# Cloud collector: one TfL poll every ~10 minutes, committed to the `data` branch.
-# GitHub's scheduler is best-effort: runs can start late or be skipped under load, and the
-# schedule only runs from the default branch. The warehouse treats missing polls as
-# "unobserved" time, never as "no disruption", so skipped runs are honest gaps, not errors.
+# Cloud collector: ONE run polls TfL every 5 minutes for about 5.5 hours and commits to the
+# `data` branch about every 30 minutes and at the end.
+#
+# Why so long: GitHub's scheduler is best-effort. Runs start late and many are dropped (a cron of
+# every ten minutes gave about four runs a day), so "one run = one poll" collected almost
+# nothing. A long run turns each start that does happen into hours of data.
+#
+# The cron fires hourly. Only one run is active at a time (concurrency group); a trigger that
+# arrives meanwhile waits as the single PENDING run and starts when the active one ends. GitHub
+# keeps at most one pending run per group: a newer trigger cancels the older pending one, so a
+# "cancelled" run that never started is normal here.
+#
+# There are still gaps when no trigger arrives while a run is active. The warehouse treats
+# missing polls as "unobserved" time, never as "no disruption". An always-on server is the
+# proper fix (docs/LEARN.md, section 11).
 # TFL_APP_KEY is OPTIONAL: if the secret does not exist the value is empty and no key is sent.
 name: Collector
 
 on:
   schedule:
-    # off-the-hour minutes: GitHub drops/delays jobs most at the top of the hour
-    - cron: "3,13,23,33,43,53 * * * *"
+    # off the top of the hour: GitHub drops/delays jobs most there
+    - cron: "23 * * * *"
   workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "How long this run polls, in minutes (at most 340)"
+        required: false
+        default: "330"
 
 # contents: write is needed ONLY to push to the data branch (with the built-in token).
 permissions:
   contents: write
 
-# one collector at a time; a queued run waits instead of racing a push
+# one collector at a time; a triggered run waits instead of overlapping
 concurrency:
   group: collector
   cancel-in-progress: false
@@ -23,7 +39,8 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    # GitHub stops a hosted job at 360 minutes. 330 of polling + set-up + the last push fits.
+    timeout-minutes: 350
     steps:
       - name: Check out the code (no credentials kept)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,17 +54,28 @@ jobs:
       - name: Install only the core dependencies (requests, python-dotenv)
         run: uv sync --frozen --no-default-groups
       - name: Check out the data branch (the first run creates it)
+        id: sync
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: uv run --no-sync tfl-cloud data-sync --dir data_branch
-      - name: Poll TfL once
-        env:
-          TFL_APP_KEY: ${{ secrets.TFL_APP_KEY }}
-        run: >
-          uv run --no-sync tfl-collect --once --out data_branch/raw --gzip-all
-          --aggregate-arrivals --arrivals-every-minutes 30 --slot-minutes 10
-          --tolerate-api-errors
-      - name: Commit and push the new files (only if there are any)
+      - name: Poll TfL every 5 minutes, pushing about every 30
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-sync tfl-cloud data-push --dir data_branch --message "collect $(date -u +%Y-%m-%dT%H:%MZ)"
+          TFL_APP_KEY: ${{ secrets.TFL_APP_KEY }}
+          DURATION_MINUTES: ${{ inputs.duration_minutes || '330' }}
+          PYTHONUNBUFFERED: "1"
+        # `exec`, and no `uv run` wrapper: when a run is cancelled GitHub signals the step's own
+        # process, so that process has to be the collector for it to push before it is killed.
+        run: >
+          exec .venv/bin/tfl-cloud collect --dir data_branch
+          --duration-minutes "$DURATION_MINUTES" --interval-seconds 300
+          --push-every-minutes 30 --arrivals-every-minutes 30 --tolerate-api-errors
+      - name: Push anything left over (also after a failure or a cancellation)
+        if: always() && steps.sync.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        # a killed git process can leave a lock or a half-done rebase behind; clear them first
+        run: |
+          rm -f data_branch/.git/index.lock
+          git -C data_branch rebase --abort 2>/dev/null || true
+          uv run --no-sync tfl-cloud data-push --dir data_branch --message "collect: last push"

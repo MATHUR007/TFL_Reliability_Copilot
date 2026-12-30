@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 
 import pytest
 import yaml
+
+from tfl_copilot.cloud import cli as cloud_cli
+from tfl_copilot.cloud import long_collect
 
 WF_DIR = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 FILES = sorted(WF_DIR.glob("*.yml"))
@@ -76,14 +80,43 @@ def test_ci_is_read_only():
 def test_collector_schedule_is_sane_and_runs_one_at_a_time():
     wf = load("collect.yml")
     (cron,) = [s["cron"] for s in wf["on"]["schedule"]]
-    minutes = [int(m) for m in cron.split()[0].split(",")]
-    assert 0 not in minutes, "avoid the top of the hour, where GitHub delays/drops jobs"
-    gaps = sorted((b - a) % 60 for a, b in zip(minutes, minutes[1:] + minutes[:1], strict=True))
-    assert min(gaps) >= 5, "GitHub's shortest allowed schedule interval is 5 minutes"
+    minute, hour = cron.split()[:2]
+    assert minute.isdigit() and int(minute) != 0 and hour == "*", "hourly, off the hour"
     assert "workflow_dispatch" in wf["on"]
     assert wf["concurrency"] == {"group": "collector", "cancel-in-progress": False}
     assert wf["permissions"] == {"contents": "write"}  # to push the data branch only
-    assert wf["jobs"]["collect"]["timeout-minutes"] <= 10
+
+
+def _collect_step():
+    steps = load("collect.yml")["jobs"]["collect"]["steps"]
+    return next(s for s in steps if "tfl-cloud collect" in s.get("run", ""))
+
+
+def test_the_long_run_fits_inside_the_job_limit():
+    wf = load("collect.yml")
+    job = wf["jobs"]["collect"]
+    duration = int(wf["on"]["workflow_dispatch"]["inputs"]["duration_minutes"]["default"])
+    assert f"'{duration}'" in _collect_step()["env"]["DURATION_MINUTES"]  # scheduled runs too
+    assert duration == long_collect.DEFAULT_DURATION_MIN
+    assert duration <= long_collect.MAX_DURATION_MIN < job["timeout-minutes"] < 360
+    assert job["timeout-minutes"] - duration >= 15  # margin for set-up and the last push
+
+
+def test_a_cancelled_run_can_still_push():
+    run = _collect_step()["run"]
+    # the collector must BE the step's process, or GitHub's stop signals never reach it
+    assert run.startswith("exec .venv/bin/tfl-cloud collect")
+    last = load("collect.yml")["jobs"]["collect"]["steps"][-1]
+    assert last["if"].startswith("always()") and "tfl-cloud data-push" in last["run"]
+
+
+def test_workflow_collect_arguments_are_accepted_by_the_cli(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cloud_cli, "cmd_collect", lambda ns: seen.update(vars(ns)) or 0)
+    argv = shlex.split(_collect_step()["run"].replace("$DURATION_MINUTES", "330"))[2:]
+    assert cloud_cli.main(argv) == 0
+    assert seen["interval_seconds"] == 300 and seen["push_every_minutes"] == 30
+    assert seen["tolerate_api_errors"] is True and seen["duration_minutes"] == 330
 
 
 def test_collector_installs_no_optional_groups_and_pushes_with_retry_helper():
@@ -91,6 +124,7 @@ def test_collector_installs_no_optional_groups_and_pushes_with_retry_helper():
     runs = " ".join(s.get("run", "") for s in steps)
     assert "--no-default-groups" in runs and "--group" not in runs
     assert "tfl-cloud data-push" in runs and "--tolerate-api-errors" in runs
+    assert "tfl-collect" not in runs
     assert "--frozen" in runs
 
 
@@ -101,6 +135,10 @@ def test_warehouse_publishes_only_after_a_successful_build():
         next(n for n in names if n.startswith("Publish")))
     assert wf["concurrency"]["group"] == "warehouse"
     assert wf["jobs"]["build"]["timeout-minutes"] <= 30
+    # freshness is checked last, so old data can never stop a publish
+    assert names[-1].startswith("Report data freshness")
+    check = wf["jobs"]["build"]["steps"][-1]
+    assert "480" in check["env"]["STALE_FAIL_MINUTES"] and "--warn-age-minutes" in check["run"]
 
 
 def test_keepalive_job_has_only_actions_write():

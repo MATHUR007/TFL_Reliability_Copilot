@@ -142,19 +142,32 @@ def events_timeline(df: pd.DataFrame) -> alt.Chart:
 
 
 def coverage_bars(df: pd.DataFrame) -> alt.Chart:
+    """% of each day observed. A gray column stands behind every day, so a day with little or no
+    data is visibly empty instead of just missing; short periods also get the number on top."""
     d = df.copy()
     d["flag"] = np.where(d["coverage_pct"] < 99.9, "has gaps", "complete")
+    d["whole_day"] = 100.0
     scale = alt.Scale(domain=["complete", "has gaps"], range=[T.BLUE, T.ORANGE])
-    return style(alt.Chart(d).mark_bar(cornerRadiusEnd=3, size=14).encode(
+    y_scale = alt.Scale(domain=[0, 108])  # room for the label above a full bar
+    base = alt.Chart(d).encode(
         x=alt.X("local_date:T", title=None, axis=alt.Axis(format="%d %b", grid=False)),
-        y=alt.Y("coverage_pct:Q", title="% of the day observed", scale=alt.Scale(domain=[0, 100])),
-        color=alt.Color("flag:N", scale=scale, legend=alt.Legend(title=None)),
         tooltip=[alt.Tooltip("local_date:T", title="Date", format="%a %d %b"),
                  alt.Tooltip("coverage_pct:Q", title="Coverage %", format=".1f"),
                  alt.Tooltip("n_status_polls:Q", title="Polls"),
                  alt.Tooltip("unobserved_minutes:Q", title="Unobserved min", format=".0f"),
-                 alt.Tooltip("failed_status_calls:Q", title="Failed API calls")]
-    ).properties(height=220))
+                 alt.Tooltip("failed_status_calls:Q", title="Failed API calls")])
+    behind = base.mark_bar(size=14, color=T.NEUTRAL).encode(
+        y=alt.Y("whole_day:Q", title="% of the day observed", scale=y_scale,
+                axis=alt.Axis(values=[0, 25, 50, 75, 100], domain=False)))
+    bars = base.mark_bar(cornerRadiusEnd=3, size=14).encode(
+        y=alt.Y("coverage_pct:Q", scale=y_scale),
+        color=alt.Color("flag:N", scale=scale, legend=alt.Legend(title=None)))
+    layers = [behind, bars]
+    if len(d) <= 31:
+        layers.append(base.mark_text(dy=-6, fontSize=10, color=T.INK_2).encode(
+            y=alt.Y("coverage_pct:Q", scale=y_scale),
+            text=alt.Text("coverage_pct:Q", format=".0f")))
+    return style(alt.layer(*layers).properties(height=220))
 
 
 def service_line(df: pd.DataFrame) -> alt.Chart:

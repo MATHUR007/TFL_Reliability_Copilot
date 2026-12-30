@@ -1,6 +1,7 @@
 """``tfl-cloud``: commands run by the GitHub Actions workflows (and by you, to check things).
 
     tfl-cloud data-sync   check out the `data` branch into ./data_branch (creates it first time)
+    tfl-cloud collect     poll TfL for hours, committing and pushing as it goes
     tfl-cloud data-push   commit what changed there and push, retrying if another job pushed
     tfl-cloud compact     fold complete days of tiny files into one file per day
     tfl-cloud build       dbt build + tests + risk model -> small dashboard database
@@ -11,15 +12,21 @@
 from __future__ import annotations
 
 import argparse
+import json
+import logging
+import math
 import os
 import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ..config import REPO_ROOT
-from . import gitdata
-from .compact import compact_days
+from ..collector.collect import arrivals_due, poll_once, utc_now
+from ..collector.storage import LocalStore
+from ..collector.tfl_client import TflClient
+from ..config import DEFAULT_POLL_INTERVAL_S, MIN_POLL_INTERVAL_S, REPO_ROOT, tfl_app_key
+from . import gitdata, long_collect
+from .compact import SOURCES, compact_days
 
 _STAMP = re.compile(r"part-(\d{8}T\d{6}Z)-")
 
@@ -41,7 +48,10 @@ def latest_poll(data_dir: Path) -> datetime | None:
     stamps: list[str] = []
     ls = Path(data_dir) / "raw" / "line_status"
     for day in sorted(ls.glob("dt=*"), reverse=True):
-        stamps = [m.group(1) for p in day.rglob("*") if (m := _STAMP.search(p.name))]
+        names = [p.name for p in day.rglob("*")]
+        if (day / SOURCES).exists():  # a compacted day lists the files it was made from
+            names += json.loads((day / SOURCES).read_text(encoding="utf-8"))
+        stamps = [m.group(1) for n in names if (m := _STAMP.search(n))]
         if stamps:
             break
     if not stamps:
@@ -64,6 +74,59 @@ def cmd_data_push(ns: argparse.Namespace) -> int:
     out = gitdata.commit_and_push(Path(ns.dir), ns.message, ns.remote, ns.branch, _token())
     print(f"data branch: {out}")
     return 0
+
+
+def _step_summary(markdown: str) -> None:
+    """Show a short report on the workflow run's page (no-op outside GitHub Actions)."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(markdown + "\n")
+
+
+def _annotate(level: str, title: str, text: str) -> None:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::{level} title={title}::{text[:300]}", flush=True)
+
+
+def cmd_collect(ns: argparse.Namespace) -> int:
+    if not 0 < ns.duration_minutes <= long_collect.MAX_DURATION_MIN:
+        raise SystemExit(f"--duration-minutes must be above 0 and at most "
+                         f"{long_collect.MAX_DURATION_MIN} (a GitHub job stops at 360)")
+    if ns.interval_seconds < MIN_POLL_INTERVAL_S:
+        raise SystemExit(f"--interval-seconds must be >= {MIN_POLL_INTERVAL_S}")
+    if ns.push_every_minutes <= 0:
+        raise SystemExit("--push-every-minutes must be above 0")
+    directory = Path(ns.dir)
+    if not (directory / ".git").exists():
+        raise SystemExit(f"{directory} is not a git working copy; run `tfl-cloud data-sync` first")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    remote = ns.remote or gitdata.run_git(["remote", "get-url", "origin"],
+                                          cwd=directory).stdout.strip()
+    gitdata.mask_in_actions_logs(remote, _token())
+    client = TflClient(app_key=tfl_app_key())
+    store = LocalStore(directory / "raw", compress_all=True)
+    slot = max(1, math.ceil(ns.interval_seconds / 60))  # one arrivals poll per window
+
+    def poll():
+        want = arrivals_due(utc_now(), ns.arrivals_every_minutes, slot)
+        return poll_once(client, store, with_arrivals=want, aggregate=True)
+
+    def push():
+        return gitdata.commit_and_push(directory, f"collect {utc_now():%Y-%m-%dT%H:%MZ}",
+                                       ns.remote, ns.branch, _token())
+
+    stop = long_collect.StopSignal()
+    with stop.installed():
+        summary = long_collect.run_long(
+            poll, push, duration_s=ns.duration_minutes * 60, interval_s=ns.interval_seconds,
+            push_every_s=ns.push_every_minutes * 60, stop=stop)
+    print(f"collector: {summary.text()}")
+    _step_summary(f"### Collector\n{summary.text()}")
+    if summary.failed_polls:
+        _annotate("warning", "TfL API error",
+                  f"{summary.failed_polls} of {summary.polls} polls; last: {summary.errors[-1]}")
+    return 0 if (ns.tolerate_api_errors or not summary.failed_polls) else 1
 
 
 def cmd_compact(ns: argparse.Namespace) -> int:
@@ -116,17 +179,31 @@ def cmd_publish(ns: argparse.Namespace) -> int:
 
 
 def cmd_status(ns: argparse.Namespace) -> int:
+    """How old is the newest data? Old data is only a warning; "stuck" data fails."""
     last = latest_poll(Path(ns.data_dir))
     if last is None:
         print("no polls found in the data branch")
+        _annotate("error", "No data", "no polls found in the data branch")
         return 1
     age = (datetime.now(UTC) - last).total_seconds() / 60
-    print(f"last poll: {last:%Y-%m-%d %H:%M} UTC ({age:.0f} min ago)")
+    line = f"last poll: {last:%Y-%m-%d %H:%M} UTC ({age:.0f} min ago)"
+    print(line)
+    state, code = "fresh", 0
     if ns.max_age_minutes and age > ns.max_age_minutes:
-        print(f"STALE: no new data for more than {ns.max_age_minutes} minutes. Check the "
-              "Collector workflow runs in the Actions tab.", file=sys.stderr)
-        return 1
-    return 0
+        state, code = "STUCK", 1
+        why = (f"no new data for more than {ns.max_age_minutes} minutes. Check the Collector "
+               "workflow runs in the Actions tab.")
+        print(f"STUCK: {why}", file=sys.stderr)
+        _annotate("error", "Collection is stuck", f"{line}: {why}")
+    elif ns.warn_age_minutes and age > ns.warn_age_minutes:
+        state = "old"
+        why = (f"older than {ns.warn_age_minutes} minutes, so no collector run is active or its "
+               "pushes are failing. The dashboard is still published.")
+        print(f"note: data is {why}")
+        _annotate("warning", "Data is not fresh", f"{line}: {why}")
+    _step_summary(f"### Data freshness: {state}\n{line}. Warns after "
+                  f"{ns.warn_age_minutes or '-'} min, fails after {ns.max_age_minutes or '-'} min.")
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -142,6 +219,18 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--dir", default="data_branch")
     c.add_argument("--branch", default=gitdata.DATA_BRANCH)
     c.add_argument("--remote", default=None)
+    c = add("collect", cmd_collect, "poll for hours, committing and pushing as it goes")
+    c.add_argument("--dir", default="data_branch")
+    c.add_argument("--branch", default=gitdata.DATA_BRANCH)
+    c.add_argument("--remote", default=None)
+    c.add_argument("--duration-minutes", type=float, default=long_collect.DEFAULT_DURATION_MIN)
+    c.add_argument("--interval-seconds", type=int, default=DEFAULT_POLL_INTERVAL_S)
+    c.add_argument("--push-every-minutes", type=float,
+                   default=long_collect.DEFAULT_PUSH_EVERY_MIN)
+    c.add_argument("--arrivals-every-minutes", type=int, default=30, help="0 = never")
+    c.add_argument("--tolerate-api-errors", action="store_true",
+                   help="exit 0 even if TfL failed for some polls (each failure is still "
+                        "recorded in the poll log)")
     c = add("data-push", cmd_data_push)
     c.add_argument("--dir", default="data_branch")
     c.add_argument("--branch", default=gitdata.DATA_BRANCH)
@@ -162,7 +251,10 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--dest-dir", default=None, help="copy files here instead (dry runs)")
     c = add("status", cmd_status)
     c.add_argument("--data-dir", default="data_branch")
-    c.add_argument("--max-age-minutes", type=int, default=None)
+    c.add_argument("--warn-age-minutes", type=int, default=None,
+                   help="warn (but succeed) when the newest poll is older than this")
+    c.add_argument("--max-age-minutes", type=int, default=None,
+                   help="fail when the newest poll is older than this")
     ns = ap.parse_args(argv)
     try:
         return ns.fn(ns)

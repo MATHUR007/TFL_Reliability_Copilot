@@ -64,6 +64,7 @@ def test_cloud_mode_renders_with_honest_banner_and_no_source_switch(cloud):
     assert not at.exception, [e.value for e in at.exception]
     html = texts(at)
     assert "GitHub Actions" in html and "unobserved" in html
+    assert "newest poll in this data is" in html  # the fixture is old: say so
     assert "Data source" not in html  # no real/synthetic radio in the public app
     assert len(at.sidebar.radio) == 0
     assert len(at.tabs) == 5 and len(at.get("vega_lite_chart")) >= 5

@@ -8,3 +8,8 @@
 {% macro parse_utc(col) -%}
     (try_cast({{ col }} as timestamptz) at time zone 'UTC')
 {%- endmacro %}
+
+{# The reverse: a naive Europe/London local time to a naive UTC TIMESTAMP. #}
+{% macro london_to_utc(col) -%}
+    ((({{ col }}) at time zone 'Europe/London') at time zone 'UTC')
+{%- endmacro %}

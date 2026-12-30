@@ -154,6 +154,11 @@ clocks change.
   minutes", and when a line is closed all hour, the percentage is `NULL` (unknown), not 0%.
 - **Percentages are shares of OPEN observed minutes**, 0-100. When combining rows you must sum the
   minute columns and divide - never average percentages. (This rule is also given to the LLM.)
+- **Coverage per day** (`mart_data_coverage_daily`) has one row for every London day from the first
+  poll to the latest, including days with no polls (0%). The percentage is observed minutes divided by
+  the length of that day (1440 minutes; 1380 or 1500 when the clocks change), cut to start at the first
+  poll and end at the latest one. A gap that crosses midnight is charged to both days, not only to the
+  day it started on.
 - **London time.** Stored as naive UTC, converted by one macro:
   `(ts at time zone 'UTC') at time zone 'Europe/London'`. On the day clocks go forward there is no
   01:00 local hour; a test checks that.
@@ -383,7 +388,7 @@ tools, less control and not code-reviewable); Plotly Dash.
 
 - **uv** manages Python and dependencies (`uv sync` creates `.venv`; versions are locked in `uv.lock`;
   the Python version is pinned in `.python-version`). Alternative: pip + venv (slower, no lock file).
-- **pytest** (about 160 tests): collector retries with a fake HTTP session; SQL-guard injection corpus;
+- **pytest** (about 300 tests): collector retries with a fake HTTP session; SQL-guard injection corpus;
   executor limits (read-only, no external access, timeout, row cap); agent paths (answered, refused,
   blocked, repaired, no data, API error, rate-limited) with a scripted model; Groq client behaviour
   with a fake SDK client; eval harness scoring, checkpoints and resumption; dbt marts vs independent
@@ -392,6 +397,9 @@ tools, less control and not code-reviewable); Plotly Dash.
 - **ruff** is a fast linter (replaces flake8, isort and others). Config in `pyproject.toml`.
 - **GitHub Actions** (`.github/workflows/ci.yml`): installs, lints, builds the synthetic fixture,
   runs the dbt tests and pytest, and runs the fake-model eval. It uses **no secrets**.
+  *A real bug from this:* CI failed on GitHub while everything passed on the laptop. The hygiene test
+  searches committable files for the developer's account name, and GitHub's Linux machines log in as
+  `runner`, an ordinary word in this code ("dbtRunner"). Generic service-account names are now ignored.
 - **Mermaid/README/docs** are part of the deliverable: a project nobody can run is not a portfolio piece.
 
 **Likely questions**
@@ -406,22 +414,45 @@ tools, less control and not code-reviewable); Plotly Dash.
 data (gaps of 45 h, 12 h, 3 h). A public live link also needs something that is always on.
 
 **What was built** (setup in [`DEPLOY.md`](DEPLOY.md)):
-1. **Collector as a scheduled workflow** (`.github/workflows/collect.yml`): cron every ~10 minutes
-   (off the top of the hour, because GitHub delays and drops jobs most there), runs
-   `tfl-collect --once`, writes gzip files into a checkout of the `data` branch and pushes one commit.
-   A `concurrency` group means runs never overlap; the push helper (`cloud/gitdata.py`) rebases and
-   retries if another job pushed first. Only the core dependencies are installed (no dbt) so a run takes
-   about a minute.
+1. **Collector as a long-running workflow** (`.github/workflows/collect.yml`, `tfl-cloud collect`,
+   code in `cloud/long_collect.py`). One run polls every 5 minutes for 5 h 30 min, commits and pushes
+   after the first poll, then about every 30 minutes and at the end. The cron is hourly. A
+   `concurrency` group allows one active run plus one pending run, so runs never overlap; the push
+   helper (`cloud/gitdata.py`) rebases and retries if another job pushed first. Only the core
+   dependencies are installed (no dbt).
+
+   *Why long runs?* The first design was "cron every 10 minutes, one poll per run". Measured result:
+   GitHub started it only 24 times in 6 days (3.4 to 10.6 hours apart), about four polls a day. The
+   schedule decides only *when a run starts*, and GitHub treats it as best-effort. So each start that
+   does happen is now turned into hours of data.
+
+   *Trade-offs.* A lost run is bigger than a lost poll (hence a push every 30 minutes: that is the most
+   a killed run can lose). Coverage is still not 100%: if no trigger arrived while a run was active,
+   nothing starts until the next one (replaying the real start times gives about 88%). It uses far more
+   runner time, which is free for public repositories but sits badly with GitHub's Actions terms
+   (no disproportionate burden; on hosted runners, nothing unrelated to building or publishing the
+   software), so GitHub may restrict it. A code change takes effect only from the next run.
+
+   *The proper long-term fix* is an always-on machine (a small VPS, or a Raspberry Pi at home) running
+   `tfl-collect --loop` under a service manager that restarts it, pushing to object storage or a
+   database. It costs a few pounds a month or some hardware, which this prototype deliberately avoids.
+
+   *Stopping cleanly.* On cancellation the runner sends SIGINT to the step's process, SIGTERM 7.5 s
+   later and kills it 2.5 s after that. So the workflow starts the collector with `exec` (it must *be*
+   that process), the signal ends the wait or the TfL request at once, a signal during a push is only
+   noted (a push is never cut in half), and a final `if: always()` step pushes anything left.
 2. **The `data` branch** is an *orphan* branch: it shares no history with `main`, so `main` stays a clean
    code history. Files are tiny gzip JSONL, one per poll and dataset. Arrivals are reduced to per-line
    counts *at collection time* because the warehouse only ever used counts (see below).
-3. **Daily compaction** (`cloud/compact.py`): once a UTC day is complete, its ~340 tiny files are merged
-   into one file per dataset. Idempotent and crash-safe through a `compacted.sources.json` list; today's
+3. **Daily compaction** (`cloud/compact.py`): once a UTC day is complete, its hundreds of tiny files
+   are merged into one file per dataset. Idempotent and crash-safe through a `compacted.sources.json` list; today's
    files are never touched.
 4. **Warehouse workflow** (every 3 hours): clone `data` (depth 1), compact, run dbt **with its tests**,
    train the risk model if there is enough data, export only the `marts` + stamps into a small DuckDB, and
    upload it to a GitHub **Release** asset, replacing the old one. If a dbt test fails nothing is
-   published.
+   published. Old data does not block this: freshness is checked **after** publishing, warns after 90
+   minutes and fails only after 8 hours ("stuck"), so an ordinary scheduler gap no longer sends an
+   email.
 5. **Dashboard in cloud mode** (`TFL_MODE=cloud`): downloads `latest.json` (a tiny pointer with the file's
    sha256), fetches the database only when the hash changed, verifies it, caches for 10 minutes. No
    secrets are needed to read it because the repository is public.
@@ -431,8 +462,9 @@ data (gaps of 45 h, 12 h, 3 h). A public live link also needs something that is 
    questions** (vetted SQL, no model) that always work.
 
 **Honesty about gaps.** GitHub's schedule is best-effort. The warehouse already treated missing polls as
-*unobserved* time (a poll vouches for at most 15 minutes), so a skipped run lowers the coverage
-percentage instead of inventing "no disruption". The dashboard says this in a banner.
+*unobserved* time (a poll vouches for at most 15 minutes), so the wait between two runs lowers the
+coverage percentage instead of inventing "no disruption". The dashboard shows the percentage observed
+for every day and warns when the total is below 90%.
 
 **Why a git branch instead of a bucket (prototype trade-offs).**
 
@@ -442,7 +474,7 @@ percentage instead of inventing "no disruption". The dashboard says this in a ba
 | Secrets | none (built-in per-run token) | access keys to create, store, rotate |
 | History / audit | every poll is a commit | versioning optional, extra cost |
 | Size | recommended under 1 GB per repo; history never shrinks | effectively unlimited |
-| Write rate | ~150 commits a day is fine; much faster is not | thousands of PUTs per second |
+| Write rate | ~50 commits a day is fine; much faster is not | thousands of PUTs per second |
 | Concurrency | one writer at a time with retry | many writers |
 | Privacy | public | private by default |
 
@@ -456,12 +488,12 @@ assets (each file under 2 GiB).
 
 **Why does git history matter for compaction?** Deleting files in a later commit shrinks the working tree
 and the time to clone, but old blobs stay in history. So compaction keeps the tree flat; the history grows
-at the data rate (about 6 MB a month measured) and can be squashed by recreating the orphan branch.
+at the data rate (roughly 20 MB a month, estimated) and can be squashed by recreating the orphan branch.
 
 **Why were arrivals thinned?** Raw arrival predictions were the bulk of the data (measured on the local run: about 2 MB per
 arrivals poll uncompressed, ~100 KB gzipped, versus ~8 KB for a status poll), yet only two numbers per line and poll reach any mart (predictions and distinct vehicles). They are
 now stored as those two numbers per (poll, line) (`pre_n_predictions`, `pre_n_vehicles`), polled every
-~30 minutes instead of every 10. A test builds the marts from the compacted, aggregated cloud files and
+~30 minutes instead of every 5. A test builds the marts from the compacted, aggregated cloud files and
 checks every mart equals the marts built from the original raw files.
 
 **Why does the Streamlit entrypoint live in `deploy/streamlit/`?** Community Cloud picks the first
@@ -471,8 +503,9 @@ the whole dev stack. A small `requirements.txt` next to a small entrypoint file 
 **Likely questions**
 1. *Why not a database or a bucket?* For a prototype nothing beats zero accounts and zero secrets; I know
    exactly when to move (table above) and the storage interface already allows it.
-2. *What happens when GitHub skips or delays a run?* A gap in observed time, which the metrics already
-   handle; coverage is displayed, never hidden. Runs are idempotent and independent, so late runs are fine.
+2. *What happens when GitHub skips or delays a run?* If a run is active, nothing: it covers hours by
+   itself. If none is, there is a gap in observed time, which the metrics already handle; coverage is
+   displayed, never hidden. One pending run is enough to chain runs back to back.
 3. *How do you stop two jobs corrupting the branch?* Concurrency groups, additive unique file names,
    fetch + rebase + retry on rejected pushes, and compaction that records what it merged.
 4. *How do you stop the public chat from burning your API key?* Per-visitor and global caps below the
@@ -481,9 +514,12 @@ the whole dev stack. A small `requirements.txt` next to a small entrypoint file 
 5. *What are the security choices in the workflows?* Least-privilege `permissions`, actions pinned to
    commit SHAs, no `pull_request_target`, secrets only through `env`, token passed to git via environment
    (not command line) and masked, no secret in any file; tests assert these.
-6. *What can fail that you could not test?* The real scheduler (delays, the 60-day inactivity pause), real
-   Streamlit Community Cloud builds, and the `gh release` upload against real GitHub; everything else was
-   run against a local bare git repository and a local web server.
+6. *What can fail that you could not test?* The real scheduler (delays, the 60-day inactivity pause),
+   GitHub's real cancellation signals and time limit, and real Streamlit Community Cloud builds; the
+   collector was run against a local bare git repository.
+7. *Why not just keep a server running?* That is the right answer for production. For a no-card
+   prototype, long jobs on a free runner give most of the coverage; I can state the measured coverage,
+   the limits and what I would move to.
 
 ---
 
@@ -495,6 +531,7 @@ the whole dev stack. A small `requirements.txt` next to a small entrypoint file 
 - **PR-AUC** - area under the precision-recall curve; good for rare events.
 - **purge gap** - rows deliberately dropped between train/validation/test so labels cannot overlap.
 - **text-to-SQL** - translating a question into a database query.
+- **pending run** - a run waiting for its concurrency group; GitHub keeps at most one per group by default.
 - **orphan branch** - a git branch with no shared history, used here for the `data` branch.
 - **compaction** - merging many small files into one so the working tree stays small.
 - **list-price equivalent** - tokens x the published price, even if the free tier means you pay nothing.
